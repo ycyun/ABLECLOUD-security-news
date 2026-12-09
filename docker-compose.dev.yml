@@ -1,0 +1,8 @@
+# Docker Hot Reload 오버라이드 설정
+# 실행: docker compose -f docker-compose.yml -f docker-compose.dev.yml up
+services:
+  vulnwatch:
+    volumes:
+      - ./app:/app/app
+      - ./data:/app/data
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--reload", "--reload-dir", "/app/app"]

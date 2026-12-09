@@ -1,0 +1,1716 @@
+/* VulnWatch SOC Dashboard Frontend (Vanilla ES) */
+const state = {
+  auth: { auth_enabled: true, needs_setup: false, authenticated: false, username: null },
+  tab: "dashboard",
+  articles: { page: 1, page_size: 15, source_group: "", search: "", urgent_only: false, asset_tag: "", asset_impacted_only: false },
+  cveFilter: { asset_tag: "", asset_impacted_only: false },
+  cveItems: [],
+  feeds: [],
+  channels: [],
+  assetProfiles: [],
+  selectedAssetProfile: null,
+  currentCve: null,
+};
+
+const TAB_TITLES = {
+  dashboard: "보안 피드 대시보드",
+  cve: "CVE 분석 · 조회",
+  assets: "자산 / 기술스택 관리 (rpm -qa)",
+  feeds: "RSS 피드 관리",
+  channels: "봇 채널 설정 (Telegram · Discord · Synology Chat)",
+  logs: "알림 발송 이력 로그",
+  settings: "관리자 메뉴",
+};
+
+function esc(val) {
+  return String(val ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function fmtDate(iso) {
+  if (!iso) return "-";
+  return String(iso).slice(0, 16).replace("T", " ");
+}
+
+function isPlainLeftClick(e) {
+  return e.button === 0 && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey;
+}
+
+function renderImpactGroupsHtml(groups) {
+  if (!groups || !groups.length) return "";
+  return groups.map((g) => {
+    const lines = (g.entries || []).map((e) => {
+      const rangePart = e.version_inequality ? ` <span class="muted">(${esc(e.version_inequality)})</span>` : "";
+      return `<div class="impact-entry-line"><strong>${esc(e.tag)}</strong>: <code>${esc(e.package)}</code> 사용중${rangePart}</div>`;
+    }).join("");
+    return `
+      <div class="impact-group">
+        ${lines}
+        <div class="impact-advice">→ ${esc(g.range_ko)}. ${esc(g.update_advice)}</div>
+      </div>
+    `;
+  }).join("");
+}
+
+function showToast(message, type = "info") {
+  const container = document.getElementById("toast-container");
+  const el = document.createElement("div");
+  el.className = `toast ${type}`;
+  el.textContent = message;
+  container.appendChild(el);
+  setTimeout(() => el.remove(), 4200);
+}
+
+async function api(path, options = {}) {
+  const opts = {
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+    ...options,
+  };
+  const res = await fetch(path, opts);
+  if (res.status === 401) {
+    await checkAuthAndBoot();
+    throw new Error("로그인이 필요합니다.");
+  }
+  const text = await res.text();
+  let data = {};
+  try { data = text ? JSON.parse(text) : {}; } catch { data = { detail: text }; }
+  if (!res.ok) {
+    throw new Error(data.detail || `요청 실패 (HTTP ${res.status})`);
+  }
+  return data;
+}
+
+async function apiUpload(path, formData) {
+  const res = await fetch(path, {
+    method: "POST",
+    credentials: "same-origin",
+    body: formData,
+  });
+  if (res.status === 401) {
+    await checkAuthAndBoot();
+    throw new Error("로그인이 필요합니다.");
+  }
+  const text = await res.text();
+  let data = {};
+  try { data = text ? JSON.parse(text) : {}; } catch { data = { detail: text }; }
+  if (!res.ok) {
+    throw new Error(data.detail || `업로드 실패 (HTTP ${res.status})`);
+  }
+  return data;
+}
+
+// ---------- Theme ----------
+function initTheme() {
+  const saved = localStorage.getItem("vw_theme") || "dark";
+  document.documentElement.setAttribute("data-theme", saved);
+}
+function toggleTheme() {
+  const cur = document.documentElement.getAttribute("data-theme") || "dark";
+  const next = cur === "dark" ? "light" : "dark";
+  document.documentElement.setAttribute("data-theme", next);
+  localStorage.setItem("vw_theme", next);
+}
+
+// ---------- Auth ----------
+async function checkAuthAndBoot() {
+  const res = await fetch("/api/auth/status", { credentials: "same-origin" });
+  state.auth = await res.json();
+  const overlay = document.getElementById("auth-overlay");
+  const shell = document.getElementById("app-shell");
+
+  if (!state.auth.authenticated) {
+    shell.classList.add("hidden");
+    overlay.classList.remove("hidden");
+    const isSetup = state.auth.needs_setup;
+    document.getElementById("auth-title").textContent = isSetup ? "초기 관리자 계정 설정" : "관리자 로그인";
+    document.getElementById("auth-subtitle").textContent = isSetup
+      ? "최초 실행입니다. 웹 대시보드 보호를 위한 관리자 계정을 생성하세요."
+      : "VulnWatch 대시보드에 접근하려면 로그인하세요.";
+    document.getElementById("auth-submit").textContent = isSetup ? "계정 생성 및 시작" : "로그인";
+    return;
+  }
+
+  overlay.classList.add("hidden");
+  shell.classList.remove("hidden");
+  document.getElementById("current-username").textContent = state.auth.username || "anonymous";
+  document.getElementById("logout-btn").classList.toggle("hidden", !state.auth.auth_enabled);
+  document.getElementById("synology-callback-url").textContent = `${window.location.origin}/api/webhooks/synology`;
+
+  await refreshAllCoreData();
+  await applyCurrentRoute();
+}
+
+async function handleAuthSubmit(e) {
+  e.preventDefault();
+  const errBox = document.getElementById("auth-error");
+  errBox.classList.add("hidden");
+  const username = document.getElementById("auth-username").value.trim();
+  const password = document.getElementById("auth-password").value;
+  const endpoint = state.auth.needs_setup ? "/api/auth/setup" : "/api/auth/login";
+  try {
+    const res = await fetch(endpoint, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username, password }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "인증에 실패했습니다.");
+    document.getElementById("auth-password").value = "";
+    showToast(state.auth.needs_setup ? "관리자 계정이 생성되었습니다." : "로그인되었습니다.", "ok");
+    await checkAuthAndBoot();
+  } catch (err) {
+    errBox.textContent = err.message;
+    errBox.classList.remove("hidden");
+  }
+}
+
+// ---------- Navigation & Deep-link Router ----------
+const TAB_PATHS = {
+  dashboard: "/",
+  cve: "/cve",
+  assets: "/assets",
+  feeds: "/feeds",
+  channels: "/channels",
+  logs: "/logs",
+  settings: "/admin",
+};
+
+function pushRoute(targetUrl, replace = false) {
+  const current = window.location.pathname + window.location.search;
+  if (current === targetUrl) return;
+  if (replace) {
+    window.history.replaceState({}, "", targetUrl);
+  } else {
+    window.history.pushState({}, "", targetUrl);
+  }
+}
+
+function parseCurrentRoute() {
+  const path = window.location.pathname.replace(/\/+$/, "") || "/";
+  const params = new URLSearchParams(window.location.search);
+
+  const cveMatch = path.match(/^\/cve\/(cve-\d{4}-\d{4,7})$/i);
+  if (cveMatch) {
+    return { tab: "cve", cveId: cveMatch[1].toUpperCase(), assetTag: "" };
+  }
+  if (path === "/cve") return { tab: "cve", cveId: null, assetTag: params.get("asset") || "" };
+  if (path === "/assets") return { tab: "assets" };
+  if (path === "/feeds") return { tab: "feeds" };
+  if (path === "/channels") return { tab: "channels" };
+  if (path === "/logs") return { tab: "logs" };
+  if (path === "/settings" || path === "/admin") return { tab: "settings" };
+  return { tab: "dashboard", assetTag: params.get("asset") || "" };
+}
+
+async function applyCurrentRoute() {
+  const route = parseCurrentRoute();
+  if (route.tab === "cve" && route.cveId) {
+    await openCveDetail(route.cveId, false, { updateUrl: false });
+    return;
+  }
+  if (route.tab === "cve") {
+    document.getElementById("cve-detail-container").classList.add("hidden");
+    const cveAsset = route.assetTag || "";
+    state.cveFilter.asset_impacted_only = cveAsset === "__ANY__";
+    state.cveFilter.asset_tag = cveAsset && cveAsset !== "__ANY__" ? cveAsset : "";
+    const cveSel = document.getElementById("cve-asset-tag-filter");
+    if (cveSel) cveSel.value = cveAsset;
+    switchTab("cve", { updateUrl: false });
+    return;
+  }
+  if (route.tab === "dashboard" && route.assetTag) {
+    state.articles.source_group = "";
+    state.articles.search = "";
+    state.articles.urgent_only = false;
+    state.articles.asset_impacted_only = false;
+    state.articles.asset_tag = route.assetTag;
+    state.articles.page = 1;
+    document.getElementById("asset-tag-filter").value = route.assetTag;
+  }
+  switchTab(route.tab, { updateUrl: false });
+}
+
+function switchTab(tabName, { updateUrl = true } = {}) {
+  state.tab = tabName;
+  document.querySelectorAll(".nav-item").forEach((el) => {
+    el.classList.toggle("active", el.dataset.tab === tabName);
+  });
+  document.querySelectorAll(".tab-panel").forEach((el) => {
+    el.classList.toggle("active", el.id === `tab-${tabName}`);
+  });
+  const title = TAB_TITLES[tabName] || "VulnWatch";
+  document.getElementById("page-title").textContent = title;
+  document.title = `${title} — VulnWatch`;
+
+  if (updateUrl) {
+    let url = TAB_PATHS[tabName] || "/";
+    if (tabName === "dashboard" && state.articles.asset_tag) {
+      url = `/?asset=${encodeURIComponent(state.articles.asset_tag)}`;
+    } else if (tabName === "cve") {
+      if (state.cveFilter.asset_tag) {
+        url = `/cve?asset=${encodeURIComponent(state.cveFilter.asset_tag)}`;
+      } else if (state.cveFilter.asset_impacted_only) {
+        url = `/cve?asset=__ANY__`;
+      }
+    }
+    pushRoute(url);
+  }
+
+  if (tabName === "dashboard") { loadStats(); loadArticles(); }
+  if (tabName === "cve") { loadCveList(); pollCveBatchStatus(false); }
+  if (tabName === "assets") { loadAssetProfiles(); }
+  if (tabName === "feeds") { loadFeeds(); }
+  if (tabName === "channels") { loadChannels(); }
+  if (tabName === "logs") { loadLogs(); }
+  if (tabName === "settings") { loadSettings(); loadAdminCvePicker(); pollCveBatchStatus(false); }
+}
+
+async function refreshAllCoreData() {
+  await Promise.allSettled([loadStats(), loadAssetProfiles(), loadFeeds(), loadChannels()]);
+}
+
+// ---------- Dashboard Stats & Articles ----------
+async function loadStats() {
+  try {
+    const s = await api("/api/stats");
+    document.getElementById("kpi-total").textContent = s.total_articles;
+    document.getElementById("kpi-today").textContent = `오늘 수집: ${s.today_articles}건`;
+    document.getElementById("kpi-urgent").textContent = s.urgent_articles;
+    document.getElementById("kpi-asset-impact").textContent = s.asset_impacted_articles;
+    document.getElementById("kpi-asset-profiles").textContent = `활성 자산 태그: ${s.active_asset_profiles}개`;
+    document.getElementById("kpi-channels").textContent = `${s.active_channels}개`;
+    document.getElementById("kpi-success-rate").textContent = `성공률 ${s.delivery_success_rate}% (${s.logs_sent}성공/${s.logs_failed}실패)`;
+    document.getElementById("last-sync-label").textContent = s.last_sync_at
+      ? `마지막 동기화: ${fmtDate(s.last_sync_at)}`
+      : "마지막 동기화: 아직 수집 전";
+
+    const uBadge = document.getElementById("nav-badge-urgent");
+    uBadge.textContent = s.urgent_articles;
+    uBadge.classList.toggle("hidden", !s.urgent_articles);
+
+    const aBadge = document.getElementById("nav-badge-assets");
+    const assetCount = s.asset_impacted_cves ?? s.asset_impacted_articles;
+    aBadge.textContent = assetCount;
+    aBadge.classList.toggle("hidden", !assetCount);
+  } catch (err) {
+    console.error(err);
+  }
+}
+
+async function loadArticles() {
+  const p = new URLSearchParams({
+    page: String(state.articles.page),
+    page_size: String(state.articles.page_size),
+  });
+  if (state.articles.source_group) p.set("source_group", state.articles.source_group);
+  if (state.articles.search) p.set("search", state.articles.search);
+  if (state.articles.urgent_only) p.set("urgent_only", "true");
+  if (state.articles.asset_impacted_only) p.set("asset_impacted_only", "true");
+  if (state.articles.asset_tag) p.set("asset_tag", state.articles.asset_tag);
+
+  const data = await api(`/api/articles?${p.toString()}`);
+  const wrap = document.getElementById("articles-list");
+
+  if (!data.items.length) {
+    wrap.innerHTML = `<div class="empty-state">표시할 보안 공지가 없습니다. 상단의 <strong>⟳ 전체 RSS 수집</strong> 버튼을 눌러 보호나라·KNVD·KISA 최신 공지를 가져오세요.</div>`;
+    document.getElementById("articles-pagination").innerHTML = "";
+    return;
+  }
+
+  wrap.innerHTML = data.items.map((art) => {
+    const hasAsset = art.affected_assets && art.affected_assets.length > 0;
+    const cardCls = hasAsset ? "has-asset" : (art.is_urgent ? "is-urgent" : "");
+    const assetBadges = (art.affected_assets || []).map((a) => {
+      const pkgs = (a.matches || []).slice(0, 2).map((m) => `${m.product}${m.version ? " " + m.version : ""}`).join(", ");
+      return `<a class="badge badge-asset badge-clickable" href="/?asset=${encodeURIComponent(a.tag)}" data-asset-jump="${esc(a.tag)}" title="${esc(pkgs)}">🎯 ${esc(a.tag)} 영향${pkgs ? ` (${esc(pkgs)})` : ""}</a>`;
+    }).join("");
+    const impactGroupsBox = (art.asset_impact_groups && art.asset_impact_groups.length)
+      ? `<div class="ai-box" style="border-color: var(--accent)"><div class="ai-box-label" style="color: var(--accent)">🎯 영향 받는 내 자산 및 조치 권고</div>${renderImpactGroupsHtml(art.asset_impact_groups)}</div>`
+      : "";
+    const cveChips = (art.cve_list || []).map((cid) =>
+      `<a class="cve-chip" href="/cve/${encodeURIComponent(cid)}" data-cve="${esc(cid)}">${esc(cid)}</a>`
+    ).join("");
+    const kwBadges = (art.keyword_list || []).slice(0, 4).map((kw) =>
+      `<span class="badge badge-muted">#${esc(kw)}</span>`
+    ).join("");
+
+    return `
+      <article class="article-card ${cardCls}">
+        <div class="article-meta">
+          <span class="badge badge-source">${esc(art.source_group)} · ${esc(art.feed_name)}</span>
+          ${art.is_urgent ? `<span class="badge badge-urgent">🚨 긴급</span>` : ""}
+          ${assetBadges}
+          <span class="muted small" style="margin-left:auto">${esc(fmtDate(art.published_at))}</span>
+        </div>
+        <a class="article-title" href="${esc(art.link)}" target="_blank" rel="noopener noreferrer">${esc(art.title)}</a>
+        ${art.raw_summary ? `<p class="article-summary">${esc(art.raw_summary.slice(0, 320))}${art.raw_summary.length > 320 ? "…" : ""}</p>` : ""}
+        ${impactGroupsBox}
+        ${art.ai_summary ? `<div class="ai-box"><div class="ai-box-label">🧠 요약</div>${esc(art.ai_summary)}</div>` : ""}
+        <div class="article-footer">
+          <div class="chips-row">${cveChips}${kwBadges}</div>
+          <div class="inline-actions">
+            <button class="btn btn-secondary btn-sm btn-summarize" data-id="${art.id}">🧠 3줄 요약</button>
+            <button class="btn btn-secondary btn-sm btn-dispatch" data-id="${art.id}">📤 봇 발송</button>
+            <a class="btn btn-ghost btn-sm" href="${esc(art.link)}" target="_blank" rel="noopener noreferrer">원문 ↗</a>
+          </div>
+        </div>
+      </article>
+    `;
+  }).join("");
+
+  // Bind card events
+  wrap.querySelectorAll(".cve-chip").forEach((link) => {
+    link.addEventListener("click", (e) => {
+      if (!isPlainLeftClick(e)) return;
+      e.preventDefault();
+      openCveDetail(link.dataset.cve);
+    });
+  });
+  wrap.querySelectorAll("[data-asset-jump]").forEach((link) => {
+    link.addEventListener("click", (e) => {
+      if (!isPlainLeftClick(e)) return;
+      e.preventDefault();
+      jumpToAssetDashboard(link.dataset.assetJump);
+    });
+  });
+  wrap.querySelectorAll(".btn-summarize").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      btn.disabled = true;
+      btn.textContent = "요약 중...";
+      try {
+        const res = await api(`/api/articles/${btn.dataset.id}/summarize`, { method: "POST" });
+        showToast(res.used_ai ? "Ollama AI 3줄 요약이 생성되었습니다." : "구조화 요약이 생성되었습니다 (Ollama 비활성/폴백).", "ok");
+        await loadArticles();
+      } catch (err) {
+        showToast(err.message, "error");
+        btn.disabled = false;
+        btn.textContent = "🧠 3줄 요약";
+      }
+    });
+  });
+  wrap.querySelectorAll(".btn-dispatch").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      btn.disabled = true;
+      try {
+        const res = await api(`/api/articles/${btn.dataset.id}/dispatch`, { method: "POST", body: JSON.stringify({}) });
+        const sent = res.results.filter((r) => r.status === "sent").length;
+        const failed = res.results.filter((r) => r.status === "failed").length;
+        if (!res.results.length) {
+          showToast("활성화된 알림 채널이 없습니다. '봇 채널 설정'에서 채널을 추가하세요.", "error");
+        } else {
+          showToast(`수동 발송 완료: 성공 ${sent}건, 실패 ${failed}건`, failed ? "error" : "ok");
+        }
+        loadStats();
+      } catch (err) {
+        showToast(err.message, "error");
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  });
+
+  // Pagination
+  const totalPages = Math.max(1, Math.ceil(data.total / data.page_size));
+  const pag = document.getElementById("articles-pagination");
+  pag.innerHTML = `
+    <button class="btn btn-secondary btn-sm" id="pg-prev" ${data.page <= 1 ? "disabled" : ""}>이전</button>
+    <span class="muted small">${data.page} / ${totalPages} 페이지 (총 ${data.total}건)</span>
+    <button class="btn btn-secondary btn-sm" id="pg-next" ${data.page >= totalPages ? "disabled" : ""}>다음</button>
+  `;
+  document.getElementById("pg-prev")?.addEventListener("click", () => { state.articles.page--; loadArticles(); });
+  document.getElementById("pg-next")?.addEventListener("click", () => { state.articles.page++; loadArticles(); });
+}
+
+// ---------- CVE Analyzer ----------
+async function openCveDetail(cveId, refresh = false, { updateUrl = true } = {}) {
+  const normalized = cveId.trim().toUpperCase();
+  switchTab("cve", { updateUrl: false });
+  if (updateUrl) {
+    pushRoute(`/cve/${encodeURIComponent(normalized)}`);
+  }
+  document.title = `${normalized} — VulnWatch`;
+  document.getElementById("cve-lookup-input").value = normalized;
+  const container = document.getElementById("cve-detail-container");
+  container.classList.remove("hidden");
+  container.innerHTML = `<div class="card">🔍 <strong>${esc(normalized)}</strong> 정보를 NVD API · 국내 공지 · 자산 태그에서 분석하고 있습니다...</div>`;
+
+  try {
+    const d = await api(`/api/cve/${encodeURIComponent(normalized)}?refresh=${refresh ? "true" : "false"}`);
+    state.currentCve = d;
+    renderCveDetail(d);
+    loadCveList();
+  } catch (err) {
+    container.innerHTML = `<div class="card error-box">⚠️ ${esc(err.message)}</div>`;
+  }
+}
+
+function renderCveDetail(d) {
+  const container = document.getElementById("cve-detail-container");
+  const sev = (d.cvss_severity || "UNKNOWN").toUpperCase();
+  const scoreTxt = typeof d.cvss_score === "number" ? `${d.cvss_score.toFixed(1)} ${sev}` : sev;
+
+  const assetHtml = (d.asset_impact_groups && d.asset_impact_groups.length)
+    ? `<div class="ai-box" style="border-color: var(--accent)">
+        <div class="ai-box-label" style="color: var(--accent)">🎯 영향 받는 내 자산 및 조치 권고 (${(d.affected_assets || []).length}개 태그)</div>
+        ${renderImpactGroupsHtml(d.asset_impact_groups)}
+      </div>`
+    : `<div class="badge badge-ok">✅ 현재 등록된 rpm -qa 자산 태그에서 직접 영향이 감지되지 않았습니다.</div>`;
+
+  const productsHtml = (d.affected_products || []).slice(0, 16).map((p) => {
+    const label = p.product_display || `${p.vendor ? p.vendor + "/" : ""}${p.product}`;
+    const fixPart = p.fixed_version ? ` → 해결: ${p.fixed_version}` : "";
+    return `<span class="badge badge-muted">${esc(label)} ${esc(p.range_label || "")}${esc(fixPart)}</span>`;
+  }).join("") || `<span class="muted small">등록된 CPE / 공지 표 정보 없음</span>`;
+
+  const relatedHtml = (d.related_articles || []).length
+    ? d.related_articles.map((a) =>
+        `<li><span class="badge badge-source">${esc(a.source_group)}</span> <a href="${esc(a.link)}" target="_blank" rel="noopener noreferrer">${esc(a.title)}</a> <span class="muted small">(${esc(fmtDate(a.published_at))})</span></li>`
+      ).join("")
+    : `<li class="muted small">수집된 보호나라·KNVD·KISA 공지 중 일치 항목 없음</li>`;
+
+  const refsHtml = (d.references || []).slice(0, 6).map((u) =>
+    `<li><a href="${esc(u)}" target="_blank" rel="noopener noreferrer">${esc(u)}</a></li>`
+  ).join("");
+
+  container.innerHTML = `
+    <div class="cve-detail-card">
+      <div class="cve-hero">
+        <div>
+          <div class="inline-actions">
+            <h2 style="margin:0">${esc(d.cve_id)}</h2>
+            <span class="cvss-badge cvss-${esc(sev)}">CVSS ${esc(scoreTxt)}</span>
+            <span class="badge badge-muted">${esc(d.source || "NVD")}</span>
+            ${d.from_cache ? `<span class="badge badge-muted">캐시</span>` : ""}
+          </div>
+          <div class="muted small" style="margin-top:6px">
+            ${d.cvss_vector ? `벡터: <code>${esc(d.cvss_vector)}</code> · ` : ""}
+            ${d.cwe_ids ? `CWE: <code>${esc(d.cwe_ids)}</code> · ` : ""}
+            게시일: ${esc(fmtDate(d.published_at))}
+          </div>
+        </div>
+        <div class="inline-actions">
+          <button id="cve-refresh-btn" class="btn btn-secondary btn-sm">⟳ 새로고침 · AI 재요약</button>
+          <button id="cve-share-btn" class="btn btn-primary btn-sm">📤 봇 채널로 공유</button>
+          <a class="btn btn-ghost btn-sm" href="${esc(d.nvd_url)}" target="_blank" rel="noopener noreferrer">NVD 원문 ↗</a>
+        </div>
+      </div>
+
+      ${assetHtml}
+
+      <div class="ai-box">
+        <div class="ai-box-label">🧠 한국어 요약</div>
+        ${esc(d.ai_summary || d.description)}
+      </div>
+
+      <div>
+        <div class="small muted" style="margin-bottom:6px"><strong>공식 설명 (원문)</strong></div>
+        <p style="margin:0; font-size:0.88rem">${esc(d.description || "설명 없음")}</p>
+      </div>
+
+      <div>
+        <div class="small muted" style="margin-bottom:6px"><strong>영향 제품 (CPE)</strong></div>
+        <div class="chips-row">${productsHtml}</div>
+      </div>
+
+      <div class="split-grid">
+        <div>
+          <div class="small muted" style="margin-bottom:6px"><strong>📌 관련 보호나라 · KISA 국내 공지</strong></div>
+          <ul style="margin:0; padding-left:18px; font-size:0.86rem">${relatedHtml}</ul>
+        </div>
+        <div>
+          <div class="small muted" style="margin-bottom:6px"><strong>🔗 참고 링크</strong></div>
+          <ul style="margin:0; padding-left:18px; font-size:0.84rem; word-break:break-all">${refsHtml || "<li class='muted'>없음</li>"}</ul>
+        </div>
+      </div>
+    </div>
+  `;
+
+  document.getElementById("cve-refresh-btn")?.addEventListener("click", () => openCveDetail(d.cve_id, true));
+  document.getElementById("cve-share-btn")?.addEventListener("click", async (ev) => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    try {
+      const res = await api(`/api/cve/${encodeURIComponent(d.cve_id)}/dispatch`, { method: "POST", body: JSON.stringify({}) });
+      const sent = res.results.filter((r) => r.status === "sent").length;
+      if (!res.results.length) {
+        showToast("활성화된 알림 채널이 없습니다.", "error");
+      } else {
+        showToast(`${d.cve_id} 리포트를 ${sent}개 채널로 발송했습니다.`, sent ? "ok" : "error");
+      }
+    } catch (err) {
+      showToast(err.message, "error");
+    } finally {
+      btn.disabled = false;
+    }
+  });
+}
+
+const CVE_COLUMN_DEFS = [
+  { key: "cve_id", label: "CVE 번호", defaultOn: true, locked: true },
+  { key: "cvss", label: "CVSS", defaultOn: true },
+  { key: "packages", label: "영향 패키지", defaultOn: true },
+  { key: "assets", label: "영향 자산 태그", defaultOn: true },
+  { key: "title", label: "최근 공지 제목", defaultOn: true },
+  { key: "published", label: "게시일", defaultOn: false },
+  { key: "summary", label: "요약 여부", defaultOn: false },
+  { key: "articles", label: "국내 공지", defaultOn: false },
+  { key: "actions", label: "작업", defaultOn: true },
+];
+
+function getVisibleCveColumns() {
+  try {
+    const saved = JSON.parse(localStorage.getItem("vw_cve_columns") || "null");
+    if (Array.isArray(saved) && saved.length) {
+      const set = new Set(saved);
+      set.add("cve_id");
+      return set;
+    }
+  } catch {}
+  return new Set(CVE_COLUMN_DEFS.filter((c) => c.defaultOn).map((c) => c.key));
+}
+
+function saveVisibleCveColumns(colSet) {
+  localStorage.setItem("vw_cve_columns", JSON.stringify(Array.from(colSet)));
+}
+
+function renderCveColumnPicker() {
+  const menu = document.getElementById("cve-col-picker-menu");
+  if (!menu) return;
+  const visible = getVisibleCveColumns();
+  menu.innerHTML = `<div class="col-picker-title">표시할 컬럼 선택</div>` + CVE_COLUMN_DEFS.map((col) => `
+    <label class="checkbox-inline">
+      <input type="checkbox" data-cve-col="${col.key}" ${visible.has(col.key) ? "checked" : ""} ${col.locked ? "disabled" : ""} />
+      <span>${esc(col.label)}</span>
+    </label>
+  `).join("");
+  menu.querySelectorAll("input[data-cve-col]").forEach((cb) => {
+    cb.addEventListener("change", () => {
+      const next = getVisibleCveColumns();
+      if (cb.checked) next.add(cb.dataset.cveCol);
+      else next.delete(cb.dataset.cveCol);
+      next.add("cve_id");
+      saveVisibleCveColumns(next);
+      renderCveTable(state.cveItems);
+    });
+  });
+}
+
+function renderCveTable(items) {
+  const wrap = document.getElementById("cve-table-wrap");
+  if (!items.length) {
+    const emptyMsg = state.cveFilter.asset_tag
+      ? `🎯 <strong>${esc(state.cveFilter.asset_tag)}</strong> 자산에 영향을 주는 CVE가 없습니다.`
+      : `수집된 공지에서 추출된 CVE가 아직 없습니다. 위 입력창에 특정 CVE 번호(예: <code>CVE-2024-3094</code>)를 직접 입력해 조회해 보세요.`;
+    wrap.innerHTML = `<div class="empty-state">${emptyMsg}</div>`;
+    return;
+  }
+
+  const visible = getVisibleCveColumns();
+  const cols = CVE_COLUMN_DEFS.filter((c) => visible.has(c.key));
+
+  const renderCell = (it, key) => {
+    switch (key) {
+      case "cve_id":
+        return `<td><a class="cve-chip" href="/cve/${encodeURIComponent(it.cve_id)}" data-cve="${esc(it.cve_id)}">${esc(it.cve_id)}</a></td>`;
+      case "cvss": {
+        const cls = it.cvss_severity === "CRITICAL" || it.cvss_severity === "HIGH" ? "urgent" : (it.cvss_severity === "MEDIUM" ? "warn" : "muted");
+        const txt = `${it.cvss_score != null ? esc(it.cvss_score.toFixed(1)) + " " : ""}${esc(it.cvss_severity)}`;
+        return `<td><span class="badge badge-${cls}">${txt}</span></td>`;
+      }
+      case "packages": {
+        const pkgs = it.affected_packages || [];
+        return `<td><div class="chips-row">${pkgs.length ? pkgs.map((p) => `<span class="badge badge-source">${esc(p)}</span>`).join("") : `<span class="muted">-</span>`}</div></td>`;
+      }
+      case "assets": {
+        const tags = it.affected_tags || [];
+        return `<td><div class="chips-row">${tags.length ? tags.map((t) => `<span class="badge badge-asset">🎯 ${esc(t)}</span>`).join("") : `<span class="muted">-</span>`}</div></td>`;
+      }
+      case "title":
+        return `<td>${esc(it.latest_title)}</td>`;
+      case "published":
+        return `<td class="small muted" style="white-space:nowrap">${esc(fmtDate(it.latest_published_at))}</td>`;
+      case "summary":
+        return `<td><span class="badge ${it.has_summary ? "badge-ok" : "badge-muted"}">${it.has_summary ? "요약됨" : "미요약"}</span></td>`;
+      case "articles":
+        return `<td style="white-space:nowrap">${it.article_count}건</td>`;
+      case "actions":
+        return `<td><a class="btn btn-secondary btn-sm btn-open-cve" href="/cve/${encodeURIComponent(it.cve_id)}" data-cve="${esc(it.cve_id)}">요약 보기</a></td>`;
+      default:
+        return `<td>-</td>`;
+    }
+  };
+
+  wrap.innerHTML = `
+    <table>
+      <thead>
+        <tr>${cols.map((c) => `<th>${esc(c.label)}</th>`).join("")}</tr>
+      </thead>
+      <tbody>
+        ${items.map((it) => `<tr>${cols.map((c) => renderCell(it, c.key)).join("")}</tr>`).join("")}
+      </tbody>
+    </table>
+  `;
+  wrap.querySelectorAll(".cve-chip, .btn-open-cve").forEach((link) => {
+    link.addEventListener("click", (e) => {
+      if (!isPlainLeftClick(e)) return;
+      e.preventDefault();
+      openCveDetail(link.dataset.cve);
+    });
+  });
+}
+
+async function loadCveList() {
+  const search = document.getElementById("cve-list-search")?.value.trim() || "";
+  const p = new URLSearchParams();
+  if (search) p.set("search", search);
+  if (state.cveFilter.asset_tag) p.set("asset_tag", state.cveFilter.asset_tag);
+  if (state.cveFilter.asset_impacted_only) p.set("asset_impacted_only", "true");
+  const items = await api(`/api/cve?${p.toString()}`);
+  state.cveItems = items;
+  renderCveTable(items);
+}
+
+let cveBatchPollTimer = null;
+
+async function startCveBatch(mode, options = {}) {
+  const endpoint = mode === "cvss" ? "/api/cve/batch/cvss" : "/api/cve/batch/summarize";
+  const label = mode === "cvss" ? "CVSS 일괄 조회" : "요약 일괄 생성";
+  const payload = {
+    force: Boolean(options.force),
+    limit: options.limit || 200,
+    cve_ids: options.cve_ids || null,
+    date_from: options.date_from || "",
+    date_to: options.date_to || "",
+  };
+  try {
+    const st = await api(endpoint, { method: "POST", body: JSON.stringify(payload) });
+    if (st.total === 0) {
+      showToast(`${label}할 대상 CVE가 없습니다 (조건에 맞는 항목 없음 또는 이미 완료됨).`, "ok");
+      return;
+    }
+    showToast(`${label} 시작: 총 ${st.total}건 처리 중...`, "info");
+    renderCveBatchBanner(st);
+    scheduleCveBatchPoll();
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+}
+
+function renderCveBatchBanner(st) {
+  const pct = st.total > 0 ? Math.min(100, Math.round((st.processed / st.total) * 100)) : 0;
+  const modeLabel = st.mode === "cvss" ? "⚡ CVSS · 영향표 일괄 조회" : "🧠 요약 일괄 새로고침";
+
+  for (const id of ["cve-batch-cvss-btn", "cve-batch-summary-btn", "admin-batch-cvss-btn", "admin-batch-summary-btn"]) {
+    const btn = document.getElementById(id);
+    if (btn) btn.disabled = Boolean(st.running);
+  }
+
+  const pairs = [
+    ["cve-batch-banner", "cve-batch-text", "cve-batch-bar", "cve-batch-cancel-btn"],
+    ["admin-cve-batch-banner", "admin-cve-batch-text", "admin-cve-batch-bar", "admin-cve-batch-cancel-btn"],
+  ];
+
+  for (const [bannerId, textId, barId, cancelId] of pairs) {
+    const banner = document.getElementById(bannerId);
+    const textEl = document.getElementById(textId);
+    const barEl = document.getElementById(barId);
+    const cancelBtn = document.getElementById(cancelId);
+    if (!banner || !textEl || !barEl || !cancelBtn) continue;
+
+    if (st.running) {
+      banner.classList.remove("hidden");
+      cancelBtn.classList.remove("hidden");
+      textEl.textContent = `${modeLabel} 진행 중: ${st.processed} / ${st.total}건 (${pct}%) · 성공 ${st.succeeded} / 실패 ${st.failed}${st.current_cve ? ` · 현재: ${st.current_cve}` : ""}`;
+      barEl.style.width = `${pct}%`;
+    } else if (st.total > 0 && st.finished_at) {
+      banner.classList.remove("hidden");
+      cancelBtn.classList.add("hidden");
+      textEl.textContent = `✅ ${modeLabel} 완료: ${st.processed} / ${st.total}건 (성공 ${st.succeeded} · 실패 ${st.failed})${st.last_error ? ` · 참고: ${st.last_error}` : ""}`;
+      barEl.style.width = "100%";
+    } else {
+      banner.classList.add("hidden");
+    }
+  }
+}
+
+let adminPickerCves = [];
+
+async function loadAdminCvePicker() {
+  try {
+    adminPickerCves = await api("/api/cve?limit=300");
+    renderAdminCvePickerList();
+  } catch (err) {
+    console.error(err);
+  }
+}
+
+function renderAdminCvePickerList() {
+  const wrap = document.getElementById("admin-cve-picker-list");
+  if (!wrap) return;
+  const q = (document.getElementById("admin-cve-picker-search")?.value || "").trim().toLowerCase();
+  const checkedSet = new Set(
+    Array.from(wrap.querySelectorAll('input[name="admin-cve-pick"]:checked')).map((el) => el.value)
+  );
+  const filtered = adminPickerCves.filter((it) => {
+    if (!q) return true;
+    return (
+      it.cve_id.toLowerCase().includes(q) ||
+      (it.latest_title || "").toLowerCase().includes(q) ||
+      (it.affected_packages || []).some((p) => p.toLowerCase().includes(q))
+    );
+  });
+  if (!filtered.length) {
+    wrap.innerHTML = `<span class="muted small">표시할 CVE가 없습니다.</span>`;
+    return;
+  }
+  wrap.innerHTML = filtered.slice(0, 150).map((it) => {
+    const pkgs = (it.affected_packages || []).slice(0, 2).join(", ");
+    const dateStr = (it.latest_published_at || "").slice(0, 10);
+    return `
+      <label class="checkbox-inline">
+        <input type="checkbox" name="admin-cve-pick" value="${esc(it.cve_id)}" ${checkedSet.has(it.cve_id) ? "checked" : ""} />
+        <span><code>${esc(it.cve_id)}</code> ${pkgs ? `[${esc(pkgs)}] ` : ""}<span class="muted small">${esc(dateStr)}</span></span>
+      </label>
+    `;
+  }).join("");
+}
+
+function runAdminCveBatch(mode) {
+  const scope = document.getElementById("admin-cve-scope")?.value || "all";
+  const force = document.getElementById("admin-cve-force")?.checked ?? true;
+  if (scope === "date_range") {
+    const dateFrom = document.getElementById("admin-cve-from")?.value || "";
+    const dateTo = document.getElementById("admin-cve-to")?.value || "";
+    if (!dateFrom && !dateTo) {
+      showToast("시작일 또는 종료일을 하나 이상 선택해 주세요.", "error");
+      return;
+    }
+    startCveBatch(mode, { force, limit: 500, date_from: dateFrom, date_to: dateTo });
+    return;
+  }
+  if (scope === "selected") {
+    const picked = Array.from(document.querySelectorAll('input[name="admin-cve-pick"]:checked')).map((el) => el.value);
+    const manualRaw = document.getElementById("admin-cve-manual")?.value || "";
+    const manual = manualRaw.split(/[\s,;]+/).map((s) => s.trim()).filter(Boolean);
+    const unique = Array.from(new Set([...picked, ...manual]));
+    if (!unique.length) {
+      showToast("재조회할 CVE를 선택하거나 직접 입력해 주세요.", "error");
+      return;
+    }
+    startCveBatch(mode, { force, limit: 500, cve_ids: unique });
+    return;
+  }
+  startCveBatch(mode, { force, limit: 500 });
+}
+
+function scheduleCveBatchPoll() {
+  if (cveBatchPollTimer) clearTimeout(cveBatchPollTimer);
+  cveBatchPollTimer = setTimeout(() => pollCveBatchStatus(true), 1500);
+}
+
+async function pollCveBatchStatus(refreshTable = true) {
+  try {
+    const st = await api("/api/cve/batch/status");
+    renderCveBatchBanner(st);
+    if (refreshTable && state.tab === "cve") {
+      await loadCveList();
+    }
+    if (st.running) {
+      scheduleCveBatchPoll();
+    } else if (cveBatchPollTimer) {
+      clearTimeout(cveBatchPollTimer);
+      cveBatchPollTimer = null;
+    }
+  } catch (err) {
+    console.error(err);
+  }
+}
+
+// ---------- Assets (rpm -qa) ----------
+async function loadAssetProfiles() {
+  const profiles = await api("/api/assets");
+  state.assetProfiles = profiles;
+
+  // Refresh dashboard & CVE asset tag dropdowns
+  const sel = document.getElementById("asset-tag-filter");
+  const curVal = sel.value;
+  sel.innerHTML = `<option value="">모든 자산 태그</option><option value="__ANY__">🎯 내 자산 영향 공지만</option>` +
+    profiles.map((p) => `<option value="${esc(p.tag)}">🎯 ${esc(p.tag)} (${p.impacted_article_count}건)</option>`).join("");
+  sel.value = curVal;
+
+  const cveSel = document.getElementById("cve-asset-tag-filter");
+  if (cveSel) {
+    const curCveVal = state.cveFilter.asset_impacted_only ? "__ANY__" : (state.cveFilter.asset_tag || cveSel.value);
+    cveSel.innerHTML = `<option value="">모든 자산 태그</option><option value="__ANY__">🎯 내 자산 영향 CVE만</option>` +
+      profiles.map((p) => `<option value="${esc(p.tag)}">🎯 ${esc(p.tag)} (${p.impacted_cve_count ?? 0}건)</option>`).join("");
+    cveSel.value = curCveVal;
+  }
+
+  const list = document.getElementById("asset-profiles-list");
+  if (!profiles.length) {
+    list.innerHTML = `<div class="empty-state">등록된 자산 태그가 없습니다. 왼쪽에서 <code>v4.0.1-ccvm</code> 같은 태그와 <code>rpm -qa</code> 결과를 등록해 보세요.</div>`;
+    return;
+  }
+
+  list.innerHTML = profiles.map((p) => `
+    <div class="asset-profile-card">
+      <div class="card-header-row" style="margin:0">
+        <div>
+          <strong style="font-size:1rem">🎯 ${esc(p.tag)}</strong>
+          ${p.enabled ? `<span class="badge badge-ok">활성</span>` : `<span class="badge badge-muted">비활성</span>`}
+          <a class="badge badge-asset badge-clickable btn-view-impacted-cves" href="/cve?asset=${encodeURIComponent(p.tag)}" data-tag="${esc(p.tag)}" title="${esc(p.tag)} 영향 CVE 목록 바로 보기">영향 CVE ${p.impacted_cve_count ?? 0}건 →</a>
+        </div>
+        <div class="inline-actions">
+          <button class="btn btn-secondary btn-sm btn-view-pkgs" data-id="${p.id}" data-tag="${esc(p.tag)}">패키지 (${p.package_count})</button>
+          <a class="btn btn-secondary btn-sm" href="/api/assets/${p.id}/export?format=txt" download title="rpm -qa 원본 텍스트 내보내기">⬇ TXT</a>
+          <a class="btn btn-secondary btn-sm" href="/api/assets/${p.id}/export?format=csv" download title="엑셀용 CSV 내보내기">⬇ CSV</a>
+          <button class="btn btn-secondary btn-sm btn-toggle-asset" data-id="${p.id}" data-enabled="${p.enabled ? "1" : "0"}">${p.enabled ? "비활성화" : "활성화"}</button>
+          <button class="btn btn-danger-ghost btn-sm btn-del-asset" data-id="${p.id}">삭제</button>
+        </div>
+      </div>
+      ${p.description ? `<div class="muted small">${esc(p.description)}</div>` : ""}
+      <div class="muted small">업데이트: ${esc(fmtDate(p.updated_at))}</div>
+    </div>
+  `).join("");
+
+  list.querySelectorAll(".btn-view-impacted-cves").forEach((link) => {
+    link.addEventListener("click", (e) => {
+      if (!isPlainLeftClick(e)) return;
+      e.preventDefault();
+      jumpToAssetCves(link.dataset.tag);
+    });
+  });
+  list.querySelectorAll(".btn-view-pkgs").forEach((b) => {
+    b.addEventListener("click", () => openAssetPackages(Number(b.dataset.id), b.dataset.tag));
+  });
+  list.querySelectorAll(".btn-toggle-asset").forEach((b) => {
+    b.addEventListener("click", async () => {
+      await api(`/api/assets/${b.dataset.id}`, {
+        method: "PUT",
+        body: JSON.stringify({ enabled: b.dataset.enabled !== "1" }),
+      });
+      showToast("자산 태그 상태가 변경되고 공지가 재스캔되었습니다.", "ok");
+      await loadAssetProfiles();
+      loadStats();
+    });
+  });
+  list.querySelectorAll(".btn-del-asset").forEach((b) => {
+    b.addEventListener("click", async () => {
+      if (!confirm("이 자산 태그와 패키지 목록을 삭제할까요?")) return;
+      await api(`/api/assets/${b.dataset.id}`, { method: "DELETE" });
+      showToast("자산 태그가 삭제되었습니다.", "ok");
+      document.getElementById("asset-packages-card").classList.add("hidden");
+      await loadAssetProfiles();
+      loadStats();
+    });
+  });
+}
+
+async function openAssetPackages(profileId, tag) {
+  state.selectedAssetProfile = { id: profileId, tag };
+  const card = document.getElementById("asset-packages-card");
+  card.classList.remove("hidden");
+  document.getElementById("asset-packages-title").textContent = `🎯 ${tag} — 등록된 패키지 목록`;
+  document.getElementById("asset-export-txt-btn").href = `/api/assets/${profileId}/export?format=txt`;
+  document.getElementById("asset-export-csv-btn").href = `/api/assets/${profileId}/export?format=csv`;
+  await loadSelectedAssetPackages();
+}
+
+async function loadSelectedAssetPackages() {
+  if (!state.selectedAssetProfile) return;
+  const q = document.getElementById("asset-pkg-search").value.trim();
+  const pkgs = await api(`/api/assets/${state.selectedAssetProfile.id}/packages?search=${encodeURIComponent(q)}`);
+  document.getElementById("asset-packages-sub").textContent = `표시 중: ${pkgs.length}개 패키지`;
+  const wrap = document.getElementById("asset-packages-table");
+  if (!pkgs.length) {
+    wrap.innerHTML = `<div class="empty-state">일치하는 패키지가 없습니다.</div>`;
+    return;
+  }
+  wrap.innerHTML = `
+    <table>
+      <thead><tr><th>정규화 제품명</th><th>패키지명</th><th>버전</th><th>매칭 키워드</th><th>원본 라인</th></tr></thead>
+      <tbody>
+        ${pkgs.map((p) => `
+          <tr>
+            <td><strong>${esc(p.normalized_product)}</strong></td>
+            <td>${esc(p.package_name)}</td>
+            <td><code>${esc(p.version || "-")}</code></td>
+            <td>${(p.search_terms || []).map((t) => `<span class="badge badge-muted">${esc(t)}</span>`).join(" ") || "<span class='muted small'>제외됨</span>"}</td>
+            <td class="muted small"><code>${esc(p.raw_line)}</code></td>
+          </tr>
+        `).join("")}
+      </tbody>
+    </table>
+  `;
+}
+
+// ---------- RSS Feeds ----------
+async function loadFeeds() {
+  const feeds = await api("/api/feeds");
+  state.feeds = feeds;
+  const wrap = document.getElementById("feeds-table-wrap");
+  wrap.innerHTML = `
+    <table>
+      <thead>
+        <tr>
+          <th>상태</th>
+          <th>출처 그룹</th>
+          <th>피드명</th>
+          <th>수집 건수</th>
+          <th>최근 동기화</th>
+          <th>작업</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${feeds.map((f) => `
+          <tr>
+            <td>
+              <span class="badge ${f.enabled ? "badge-ok" : "badge-muted"}">${f.enabled ? "ON" : "OFF"}</span>
+              ${f.last_status === "error" ? `<span class="badge badge-urgent" title="${esc(f.last_error)}">오류</span>` : ""}
+            </td>
+            <td><span class="badge badge-source">${esc(f.source_group)}</span></td>
+            <td>
+              <div><strong>${esc(f.name)}</strong></div>
+              <div class="muted small" style="word-break:break-all">${esc(f.url)}</div>
+              ${f.last_error ? `<div class="small" style="color:var(--danger)">${esc(f.last_error.slice(0, 120))}</div>` : ""}
+            </td>
+            <td>${f.article_count}건</td>
+            <td class="small muted">${esc(fmtDate(f.last_fetched_at))}</td>
+            <td>
+              <div class="inline-actions">
+                <button class="btn btn-secondary btn-sm btn-sync-feed" data-id="${f.id}">수집</button>
+                <button class="btn btn-secondary btn-sm btn-toggle-feed" data-id="${f.id}" data-enabled="${f.enabled ? "1" : "0"}">${f.enabled ? "끄기" : "켜기"}</button>
+                <button class="btn btn-danger-ghost btn-sm btn-del-feed" data-id="${f.id}">삭제</button>
+              </div>
+            </td>
+          </tr>
+        `).join("")}
+      </tbody>
+    </table>
+  `;
+  wrap.querySelectorAll(".btn-sync-feed").forEach((b) => {
+    b.addEventListener("click", async () => {
+      b.disabled = true;
+      b.textContent = "수집 중...";
+      try {
+        const res = await api(`/api/feeds/${b.dataset.id}/sync`, { method: "POST" });
+        if (res.status === "ok") {
+          showToast(`${res.feed_name}: 신규 ${res.new_articles}건 수집 (발송 ${res.dispatched}건)`, "ok");
+        } else {
+          showToast(`${res.feed_name} 오류: ${res.error}`, "error");
+        }
+        await loadFeeds();
+        loadStats();
+      } catch (err) {
+        showToast(err.message, "error");
+      } finally {
+        b.disabled = false;
+        b.textContent = "수집";
+      }
+    });
+  });
+  wrap.querySelectorAll(".btn-toggle-feed").forEach((b) => {
+    b.addEventListener("click", async () => {
+      await api(`/api/feeds/${b.dataset.id}`, {
+        method: "PUT",
+        body: JSON.stringify({ enabled: b.dataset.enabled !== "1" }),
+      });
+      await loadFeeds();
+      loadStats();
+    });
+  });
+  wrap.querySelectorAll(".btn-del-feed").forEach((b) => {
+    b.addEventListener("click", async () => {
+      if (!confirm("이 RSS 피드와 수집된 항목을 삭제할까요?")) return;
+      await api(`/api/feeds/${b.dataset.id}`, { method: "DELETE" });
+      showToast("피드가 삭제되었습니다.", "ok");
+      await loadFeeds();
+      loadStats();
+    });
+  });
+}
+
+// ---------- Channels ----------
+const PLATFORM_LABELS = { telegram: "✈️ Telegram", discord: "🎮 Discord", synology: "💬 Synology Chat" };
+
+async function loadChannels() {
+  const channels = await api("/api/channels");
+  state.channels = channels;
+  const grid = document.getElementById("channels-grid");
+  if (!channels.length) {
+    grid.innerHTML = `<div class="empty-state" style="grid-column:1/-1">등록된 봇 알림 채널이 없습니다. <strong>+ 알림 채널 추가</strong> 버튼을 눌러 Telegram, Discord, Synology Chat 채널을 설정하세요.</div>`;
+    return;
+  }
+  grid.innerHTML = channels.map((c) => `
+    <div class="channel-card">
+      <div class="card-header-row" style="margin:0">
+        <div>
+          <span class="badge badge-source">${PLATFORM_LABELS[c.platform] || esc(c.platform)}</span>
+          <strong style="margin-left:6px">${esc(c.name)}</strong>
+        </div>
+        <span class="badge ${c.enabled ? "badge-ok" : "badge-muted"}">${c.enabled ? "활성" : "비활성"}</span>
+      </div>
+      <div class="small muted">
+        ${c.platform === "telegram" ? `Chat ID: <code>${esc(c.config.chat_id || "-")}</code> · 폴링: ${c.config.enable_polling ? "ON" : "OFF"}` : ""}
+        ${c.platform === "discord" ? `Webhook: <code>${esc(c.config.webhook_url || "미설정")}</code> · 양방향 봇: ${c.config.enable_bot ? "ON" : "OFF"}` : ""}
+        ${c.platform === "synology" ? `Webhook: <code>${esc(c.config.webhook_url || "미설정")}</code> · SSL검증: ${c.config.verify_ssl ? "ON" : "OFF"}` : ""}
+      </div>
+      <div class="chips-row">
+        ${c.notify_urgent_only ? `<span class="badge badge-urgent">긴급만</span>` : ""}
+        ${c.notify_asset_only ? `<span class="badge badge-asset">내 자산 영향만</span>` : ""}
+        ${(c.asset_tags || []).map((t) => `<span class="badge badge-asset">🎯 ${esc(t)}</span>`).join("")}
+        ${c.include_keywords ? `<span class="badge badge-muted">포함: ${esc(c.include_keywords)}</span>` : ""}
+        ${c.exclude_keywords ? `<span class="badge badge-muted">제외: ${esc(c.exclude_keywords)}</span>` : ""}
+      </div>
+      <div class="inline-actions">
+        <button class="btn btn-primary btn-sm btn-test-ch" data-id="${c.id}">테스트 발송</button>
+        <button class="btn btn-secondary btn-sm btn-edit-ch" data-id="${c.id}">수정</button>
+        <button class="btn btn-danger-ghost btn-sm btn-del-ch" data-id="${c.id}">삭제</button>
+      </div>
+    </div>
+  `).join("");
+
+  grid.querySelectorAll(".btn-test-ch").forEach((b) => {
+    b.addEventListener("click", async () => {
+      b.disabled = true;
+      b.textContent = "발송 중...";
+      try {
+        const res = await api(`/api/channels/${b.dataset.id}/test`, { method: "POST" });
+        if (res.status === "sent") {
+          showToast(`${res.channel_name} 테스트 메시지 발송 성공!`, "ok");
+        } else {
+          showToast(`테스트 실패: ${res.error}`, "error");
+        }
+        loadStats();
+      } catch (err) {
+        showToast(err.message, "error");
+      } finally {
+        b.disabled = false;
+        b.textContent = "테스트 발송";
+      }
+    });
+  });
+  grid.querySelectorAll(".btn-edit-ch").forEach((b) => {
+    b.addEventListener("click", () => {
+      const ch = state.channels.find((x) => x.id === Number(b.dataset.id));
+      if (ch) openChannelModal(ch);
+    });
+  });
+  grid.querySelectorAll(".btn-del-ch").forEach((b) => {
+    b.addEventListener("click", async () => {
+      if (!confirm("이 알림 채널을 삭제할까요?")) return;
+      await api(`/api/channels/${b.dataset.id}`, { method: "DELETE" });
+      showToast("채널이 삭제되었습니다.", "ok");
+      await loadChannels();
+      loadStats();
+    });
+  });
+}
+
+function togglePlatformFields(platform) {
+  document.querySelectorAll(".platform-fields").forEach((el) => el.classList.add("hidden"));
+  document.getElementById(`ch-fields-${platform}`)?.classList.remove("hidden");
+}
+
+function openChannelModal(ch = null) {
+  document.getElementById("channel-modal-title").textContent = ch ? "🤖 알림 채널 수정" : "🤖 알림 채널 추가";
+  document.getElementById("ch-id").value = ch ? ch.id : "";
+  document.getElementById("ch-platform").value = ch ? ch.platform : "telegram";
+  document.getElementById("ch-name").value = ch ? ch.name : "";
+  document.getElementById("ch-enabled").checked = ch ? ch.enabled : true;
+  document.getElementById("ch-urgent-only").checked = ch ? ch.notify_urgent_only : false;
+  document.getElementById("ch-asset-only").checked = ch ? ch.notify_asset_only : false;
+  document.getElementById("ch-include").value = ch ? ch.include_keywords : "";
+  document.getElementById("ch-exclude").value = ch ? ch.exclude_keywords : "";
+
+  const cfg = ch?.config || {};
+  document.getElementById("ch-tg-token").value = ch?.platform === "telegram" ? (cfg.bot_token || "") : "";
+  document.getElementById("ch-tg-chatid").value = ch?.platform === "telegram" ? (cfg.chat_id || "") : "";
+  document.getElementById("ch-tg-polling").checked = ch?.platform === "telegram" ? (cfg.enable_polling !== false) : true;
+
+  document.getElementById("ch-dc-webhook").value = ch?.platform === "discord" ? (cfg.webhook_url || "") : "";
+  document.getElementById("ch-dc-bottoken").value = ch?.platform === "discord" ? (cfg.bot_token || "") : "";
+  document.getElementById("ch-dc-enablebot").checked = ch?.platform === "discord" ? Boolean(cfg.enable_bot) : false;
+
+  document.getElementById("ch-syno-webhook").value = ch?.platform === "synology" ? (cfg.webhook_url || "") : "";
+  document.getElementById("ch-syno-outtoken").value = ch?.platform === "synology" ? (cfg.outgoing_token || "") : "";
+  document.getElementById("ch-syno-verifyssl").checked = ch?.platform === "synology" ? Boolean(cfg.verify_ssl) : false;
+
+  // Populate asset tags & feeds pickers
+  const selTags = new Set(ch?.asset_tags || []);
+  const tagPicker = document.getElementById("ch-asset-tags-picker");
+  tagPicker.innerHTML = state.assetProfiles.length
+    ? state.assetProfiles.map((p) => `<label class="checkbox-inline"><input type="checkbox" name="ch-asset-tag" value="${esc(p.tag)}" ${selTags.has(p.tag) ? "checked" : ""}/><span>${esc(p.tag)}</span></label>`).join("")
+    : `<span class="muted small">등록된 자산 태그 없음</span>`;
+
+  const selFeeds = new Set(ch?.feed_ids || []);
+  const feedPicker = document.getElementById("ch-feeds-picker");
+  feedPicker.innerHTML = state.feeds.map((f) =>
+    `<label class="checkbox-inline"><input type="checkbox" name="ch-feed-id" value="${f.id}" ${selFeeds.has(f.id) ? "checked" : ""}/><span>${esc(f.name)}</span></label>`
+  ).join("");
+
+  togglePlatformFields(document.getElementById("ch-platform").value);
+  document.getElementById("channel-modal").classList.remove("hidden");
+}
+
+// ---------- Delivery Logs ----------
+async function loadLogs() {
+  const statusF = document.getElementById("log-status-filter").value;
+  const platF = document.getElementById("log-platform-filter").value;
+  const p = new URLSearchParams();
+  if (statusF) p.set("status", statusF);
+  if (platF) p.set("platform", platF);
+  const logs = await api(`/api/logs?${p.toString()}`);
+  const wrap = document.getElementById("logs-table-wrap");
+  if (!logs.length) {
+    wrap.innerHTML = `<div class="empty-state">발송 이력이 없습니다.</div>`;
+    return;
+  }
+  wrap.innerHTML = `
+    <table>
+      <thead><tr><th>시각</th><th>상태</th><th>플랫폼 · 채널</th><th>대상 공지</th><th>오류 메시지</th><th>작업</th></tr></thead>
+      <tbody>
+        ${logs.map((l) => `
+          <tr>
+            <td class="small muted">${esc(fmtDate(l.sent_at))}</td>
+            <td><span class="badge ${l.status === "sent" ? "badge-ok" : "badge-urgent"}">${l.status === "sent" ? "성공" : "실패"}</span></td>
+            <td>${esc(l.platform)} · <strong>${esc(l.channel_name)}</strong></td>
+            <td>${esc(l.target_title)}</td>
+            <td class="small" style="color:var(--danger)">${esc(l.error_message || "-")}</td>
+            <td>${l.status === "failed" && l.article_id ? `<button class="btn btn-secondary btn-sm btn-retry-log" data-id="${l.id}">재전송</button>` : "-"}</td>
+          </tr>
+        `).join("")}
+      </tbody>
+    </table>
+  `;
+  wrap.querySelectorAll(".btn-retry-log").forEach((b) => {
+    b.addEventListener("click", async () => {
+      b.disabled = true;
+      try {
+        const res = await api(`/api/logs/${b.dataset.id}/retry`, { method: "POST" });
+        showToast(res.status === "sent" ? "재전송 성공!" : `재전송 실패: ${res.error}`, res.status === "sent" ? "ok" : "error");
+        await loadLogs();
+        loadStats();
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    });
+  });
+}
+
+// ---------- Settings ----------
+async function loadSettings() {
+  const s = await api("/api/settings");
+  document.getElementById("set-poll-interval").value = s.poll_interval_minutes;
+  document.getElementById("set-urgent-keywords").value = s.urgent_keywords;
+  document.getElementById("set-nvd-key").value = s.nvd_api_key || "";
+  document.getElementById("set-skip-initial").checked = s.skip_initial_sync_notifications;
+  document.getElementById("set-auto-cve-enrich").checked = s.auto_cve_enrich !== false;
+  document.getElementById("set-auto-cve-max").value = s.auto_cve_max_per_article || 5;
+  document.getElementById("set-ollama-enabled").checked = s.ollama_enabled;
+  document.getElementById("set-ollama-url").value = s.ollama_base_url;
+  document.getElementById("set-ollama-model").value = s.ollama_model;
+  document.getElementById("set-ollama-auto-mode").value = s.ollama_auto_mode;
+  document.getElementById("set-ollama-prompt").value = s.ollama_prompt;
+  document.getElementById("set-auth-enabled").checked = s.auth_enabled;
+}
+
+function jumpToAssetCves(tag) {
+  state.cveFilter.asset_impacted_only = false;
+  state.cveFilter.asset_tag = tag;
+  document.getElementById("cve-list-search").value = "";
+  const cveSel = document.getElementById("cve-asset-tag-filter");
+  if (cveSel) cveSel.value = tag;
+  document.getElementById("cve-detail-container").classList.add("hidden");
+  switchTab("cve");
+}
+
+function jumpToAssetDashboard(tag) {
+  state.articles.source_group = "";
+  state.articles.search = "";
+  state.articles.urgent_only = false;
+  state.articles.asset_impacted_only = false;
+  state.articles.asset_tag = tag;
+  state.articles.page = 1;
+
+  document.querySelectorAll("#source-filter-pills .pill").forEach((x) => {
+    x.classList.toggle("active", x.dataset.source === "");
+  });
+  document.getElementById("urgent-only-toggle").checked = false;
+  document.getElementById("article-search-input").value = "";
+  document.getElementById("asset-tag-filter").value = tag;
+
+  switchTab("dashboard");
+}
+
+function on(id, event, handler) {
+  document.getElementById(id)?.addEventListener(event, handler);
+}
+
+// ---------- Event Listeners ----------
+function bindEvents() {
+  on("theme-toggle", "click", toggleTheme);
+  on("auth-form", "submit", handleAuthSubmit);
+  on("logout-btn", "click", async () => {
+    await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin" });
+    await checkAuthAndBoot();
+  });
+
+  document.querySelectorAll(".nav-item").forEach((el) => {
+    el.addEventListener("click", (e) => {
+      if (!isPlainLeftClick(e)) return;
+      e.preventDefault();
+      switchTab(el.dataset.tab);
+    });
+  });
+
+  // Topbar quick CVE & Sync all
+  on("quick-cve-form", "submit", (e) => {
+    e.preventDefault();
+    const val = document.getElementById("quick-cve-input").value.trim();
+    if (val) openCveDetail(val);
+  });
+  on("sync-all-btn", "click", async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    btn.textContent = "⟳ 수집 중...";
+    try {
+      const res = await api("/api/feeds/sync", { method: "POST" });
+      showToast(`동기화 완료: ${res.synced_feeds}개 피드, 신규 ${res.new_articles}건 (알림 ${res.dispatched}건)`, "ok");
+      await refreshAllCoreData();
+      if (state.tab === "dashboard") await loadArticles();
+      if (state.tab === "cve") await loadCveList();
+    } catch (err) {
+      showToast(err.message, "error");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "⟳ 전체 RSS 수집";
+    }
+  });
+
+  // Dashboard filters
+  document.querySelectorAll("#source-filter-pills .pill").forEach((p) => {
+    p.addEventListener("click", () => {
+      document.querySelectorAll("#source-filter-pills .pill").forEach((x) => x.classList.remove("active"));
+      p.classList.add("active");
+      state.articles.source_group = p.dataset.source;
+      state.articles.page = 1;
+      loadArticles();
+    });
+  });
+  on("asset-tag-filter", "change", (e) => {
+    const v = e.target.value;
+    state.articles.asset_impacted_only = v === "__ANY__";
+    state.articles.asset_tag = v && v !== "__ANY__" ? v : "";
+    state.articles.page = 1;
+    pushRoute(state.articles.asset_tag ? `/?asset=${encodeURIComponent(state.articles.asset_tag)}` : "/", true);
+    loadArticles();
+  });
+  on("urgent-only-toggle", "change", (e) => {
+    state.articles.urgent_only = e.target.checked;
+    state.articles.page = 1;
+    loadArticles();
+  });
+  let searchTimer = null;
+  on("article-search-input", "input", (e) => {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => {
+      state.articles.search = e.target.value.trim();
+      state.articles.page = 1;
+      loadArticles();
+    }, 260);
+  });
+
+  // CVE tab
+  on("cve-lookup-form", "submit", (e) => {
+    e.preventDefault();
+    const val = document.getElementById("cve-lookup-input").value.trim();
+    if (val) openCveDetail(val);
+  });
+  on("cve-list-search", "input", () => loadCveList());
+  on("cve-asset-tag-filter", "change", (e) => {
+    const v = e.target.value;
+    state.cveFilter.asset_impacted_only = v === "__ANY__";
+    state.cveFilter.asset_tag = v && v !== "__ANY__" ? v : "";
+    const url = state.cveFilter.asset_tag
+      ? `/cve?asset=${encodeURIComponent(state.cveFilter.asset_tag)}`
+      : (state.cveFilter.asset_impacted_only ? "/cve?asset=__ANY__" : "/cve");
+    pushRoute(url, true);
+    loadCveList();
+  });
+  on("cve-batch-cvss-btn", "click", () => startCveBatch("cvss"));
+  on("cve-batch-summary-btn", "click", () => startCveBatch("summarize"));
+  on("cve-col-picker-btn", "click", (e) => {
+    e.stopPropagation();
+    const menu = document.getElementById("cve-col-picker-menu");
+    if (!menu) return;
+    renderCveColumnPicker();
+    menu.classList.toggle("hidden");
+  });
+  document.addEventListener("click", (e) => {
+    const menu = document.getElementById("cve-col-picker-menu");
+    if (menu && !menu.classList.contains("hidden") && !e.target.closest(".col-picker-wrap")) {
+      menu.classList.add("hidden");
+    }
+  });
+  on("cve-batch-cancel-btn", "click", async () => {
+    await api("/api/cve/batch/cancel", { method: "POST" });
+    showToast("일괄 작업 중지를 요청했습니다.", "info");
+    pollCveBatchStatus(true);
+  });
+
+  // Assets tab
+  on("asset-rpm-file", "change", async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    document.getElementById("asset-rpm-text").value = await file.text();
+    showToast(`${file.name} 파일을 불러왔습니다.`, "ok");
+  });
+  on("preview-rpm-btn", "click", async () => {
+    const txt = document.getElementById("asset-rpm-text").value;
+    if (!txt.trim()) {
+      showToast("먼저 rpm -qa 패키지 목록을 붙여넣어 주세요.", "error");
+      return;
+    }
+    try {
+      const res = await api("/api/assets/preview-rpm", { method: "POST", body: JSON.stringify({ rpm_text: txt }) });
+      const box = document.getElementById("rpm-preview-box");
+      box.classList.remove("hidden");
+      box.innerHTML = `
+        <div><strong>파싱 결과:</strong> 총 ${res.total_packages}개 패키지 중 추적 가능 제품 <strong>${res.trackable_products_count}개</strong></div>
+        <div class="chips-row" style="margin-top:6px">
+          ${res.sample_products.map((p) => `<span class="badge badge-source">${esc(p)}</span>`).join("")}
+        </div>
+      `;
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  });
+  on("asset-create-form", "submit", async (e) => {
+    e.preventDefault();
+    try {
+      const payload = {
+        tag: document.getElementById("asset-tag-input").value.trim(),
+        description: document.getElementById("asset-desc-input").value.trim(),
+        rpm_text: document.getElementById("asset-rpm-text").value,
+      };
+      const res = await api("/api/assets", { method: "POST", body: JSON.stringify(payload) });
+      showToast(`자산 태그 '${res.tag}' 저장 완료 (패키지 ${res.package_count}개)`, "ok");
+      document.getElementById("asset-create-form").reset();
+      document.getElementById("rpm-preview-box").classList.add("hidden");
+      await loadAssetProfiles();
+      loadStats();
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  });
+  on("rescan-assets-btn", "click", async () => {
+    const res = await api("/api/assets/rescan", { method: "POST" });
+    showToast(`재스캔 완료: 전체 ${res.total_scanned}건 중 ${res.matched_articles}건에 자산 영향 매칭`, "ok");
+    await loadAssetProfiles();
+    loadStats();
+  });
+  on("open-asset-import-btn", "click", () => {
+    document.getElementById("asset-import-form")?.reset();
+    document.getElementById("asset-import-modal")?.classList.remove("hidden");
+  });
+  on("asset-import-form", "submit", async (e) => {
+    e.preventDefault();
+    const fileInput = document.getElementById("asset-import-file");
+    const file = fileInput?.files?.[0];
+    if (!file) {
+      showToast("자산 JSON 파일을 선택해 주세요.", "error");
+      return;
+    }
+    const mode = document.getElementById("asset-import-mode")?.value || "merge";
+    if (mode === "replace" && !confirm("기존 자산 태그를 모두 삭제하고 업로드한 JSON 파일로 교체할까요?")) {
+      return;
+    }
+    const fd = new FormData();
+    fd.append("file", file);
+    fd.append("mode", mode);
+    try {
+      const res = await apiUpload("/api/assets/import/all", fd);
+      document.getElementById("asset-import-modal")?.classList.add("hidden");
+      showToast(`자산 가져오기 완료: 태그 ${res.imported_profiles}개, 패키지 ${res.imported_packages}개 복원`, "ok");
+      await loadAssetProfiles();
+      loadStats();
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  });
+  on("asset-pkg-search", "input", () => loadSelectedAssetPackages());
+  on("asset-close-pkg-btn", "click", () => {
+    document.getElementById("asset-packages-card").classList.add("hidden");
+  });
+  on("asset-reimport-btn", "click", () => {
+    if (!state.selectedAssetProfile) return;
+    document.getElementById("reimport-profile-id").value = state.selectedAssetProfile.id;
+    document.getElementById("reimport-modal-title").textContent = `🎯 ${state.selectedAssetProfile.tag} — rpm -qa 목록 갱신`;
+    document.getElementById("reimport-rpm-text").value = "";
+    document.getElementById("reimport-modal").classList.remove("hidden");
+  });
+  on("reimport-form", "submit", async (e) => {
+    e.preventDefault();
+    const pid = document.getElementById("reimport-profile-id").value;
+    try {
+      const res = await api(`/api/assets/${pid}/import-rpm`, {
+        method: "POST",
+        body: JSON.stringify({
+          rpm_text: document.getElementById("reimport-rpm-text").value,
+          replace_existing: document.getElementById("reimport-replace").checked,
+        }),
+      });
+      showToast(`${res.tag} 갱신 완료 (${res.package_count}개 패키지)`, "ok");
+      document.getElementById("reimport-modal").classList.add("hidden");
+      await loadAssetProfiles();
+      await loadSelectedAssetPackages();
+      loadStats();
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  });
+
+  // Feeds modal
+  on("open-add-feed-btn", "click", () => {
+    document.getElementById("feed-form").reset();
+    document.getElementById("feed-group").value = "사용자 정의";
+    document.getElementById("feed-modal").classList.remove("hidden");
+  });
+  on("feed-form", "submit", async (e) => {
+    e.preventDefault();
+    try {
+      await api("/api/feeds", {
+        method: "POST",
+        body: JSON.stringify({
+          name: document.getElementById("feed-name").value.trim(),
+          source_group: document.getElementById("feed-group").value.trim() || "사용자 정의",
+          url: document.getElementById("feed-url").value.trim(),
+          enabled: true,
+        }),
+      });
+      document.getElementById("feed-modal").classList.add("hidden");
+      showToast("새 RSS 피드가 추가되었습니다.", "ok");
+      await loadFeeds();
+      loadStats();
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  });
+
+  // Channels modal
+  on("open-add-channel-btn", "click", () => openChannelModal(null));
+  on("ch-platform", "change", (e) => togglePlatformFields(e.target.value));
+  on("copy-synology-url-btn", "click", async () => {
+    const txt = document.getElementById("synology-callback-url").textContent;
+    try { await navigator.clipboard.writeText(txt); showToast("콜백 URL이 복사되었습니다.", "ok"); } catch { showToast(txt, "info"); }
+  });
+  on("channel-form", "submit", async (e) => {
+    e.preventDefault();
+    const id = document.getElementById("ch-id").value;
+    const platform = document.getElementById("ch-platform").value;
+    let config = {};
+    if (platform === "telegram") {
+      config = {
+        bot_token: document.getElementById("ch-tg-token").value.trim(),
+        chat_id: document.getElementById("ch-tg-chatid").value.trim(),
+        enable_polling: document.getElementById("ch-tg-polling").checked,
+      };
+    } else if (platform === "discord") {
+      config = {
+        webhook_url: document.getElementById("ch-dc-webhook").value.trim(),
+        bot_token: document.getElementById("ch-dc-bottoken").value.trim(),
+        enable_bot: document.getElementById("ch-dc-enablebot").checked,
+      };
+    } else if (platform === "synology") {
+      config = {
+        webhook_url: document.getElementById("ch-syno-webhook").value.trim(),
+        outgoing_token: document.getElementById("ch-syno-outtoken").value.trim(),
+        verify_ssl: document.getElementById("ch-syno-verifyssl").checked,
+      };
+    }
+    const feed_ids = Array.from(document.querySelectorAll('input[name="ch-feed-id"]:checked')).map((el) => Number(el.value));
+    const asset_tags = Array.from(document.querySelectorAll('input[name="ch-asset-tag"]:checked')).map((el) => el.value);
+
+    const body = {
+      platform,
+      name: document.getElementById("ch-name").value.trim(),
+      enabled: document.getElementById("ch-enabled").checked,
+      config,
+      include_keywords: document.getElementById("ch-include").value.trim(),
+      exclude_keywords: document.getElementById("ch-exclude").value.trim(),
+      feed_ids,
+      asset_tags,
+      notify_urgent_only: document.getElementById("ch-urgent-only").checked,
+      notify_asset_only: document.getElementById("ch-asset-only").checked,
+    };
+    try {
+      await api(id ? `/api/channels/${id}` : "/api/channels", {
+        method: id ? "PUT" : "POST",
+        body: JSON.stringify(body),
+      });
+      document.getElementById("channel-modal").classList.add("hidden");
+      showToast("알림 채널이 저장되었습니다.", "ok");
+      await loadChannels();
+      loadStats();
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  });
+
+  // Logs
+  on("log-status-filter", "change", loadLogs);
+  on("log-platform-filter", "change", loadLogs);
+  on("refresh-logs-btn", "click", loadLogs);
+  on("clear-logs-btn", "click", async () => {
+    if (!confirm("모든 발송 이력 로그를 삭제할까요?")) return;
+    await api("/api/logs", { method: "DELETE" });
+    showToast("로그가 초기화되었습니다.", "ok");
+    loadLogs();
+    loadStats();
+  });
+
+  // Admin CVE batch refresh controls
+  on("admin-cve-scope", "change", (e) => {
+    const scope = e.target.value;
+    document.getElementById("admin-cve-date-box")?.classList.toggle("hidden", scope !== "date_range");
+    document.getElementById("admin-cve-select-box")?.classList.toggle("hidden", scope !== "selected");
+    if (scope === "selected" && !adminPickerCves.length) {
+      loadAdminCvePicker();
+    }
+  });
+  on("admin-cve-picker-search", "input", () => renderAdminCvePickerList());
+  on("admin-cve-select-all", "click", () => {
+    document.querySelectorAll('input[name="admin-cve-pick"]').forEach((el) => { el.checked = true; });
+  });
+  on("admin-cve-select-none", "click", () => {
+    document.querySelectorAll('input[name="admin-cve-pick"]').forEach((el) => { el.checked = false; });
+  });
+  on("admin-batch-cvss-btn", "click", () => runAdminCveBatch("cvss"));
+  on("admin-batch-summary-btn", "click", () => runAdminCveBatch("summarize"));
+  on("admin-cve-batch-cancel-btn", "click", async () => {
+    await api("/api/cve/batch/cancel", { method: "POST" });
+    showToast("일괄 작업 중지를 요청했습니다.", "info");
+    pollCveBatchStatus(true);
+  });
+
+  // Settings
+  on("general-settings-form", "submit", async (e) => {
+    e.preventDefault();
+    try {
+      await api("/api/settings", {
+        method: "PUT",
+        body: JSON.stringify({
+          poll_interval_minutes: Number(document.getElementById("set-poll-interval").value),
+          urgent_keywords: document.getElementById("set-urgent-keywords").value,
+          nvd_api_key: document.getElementById("set-nvd-key").value,
+          skip_initial_sync_notifications: document.getElementById("set-skip-initial").checked,
+          auto_cve_enrich: document.getElementById("set-auto-cve-enrich").checked,
+          auto_cve_max_per_article: Number(document.getElementById("set-auto-cve-max").value || 5),
+          ollama_enabled: document.getElementById("set-ollama-enabled").checked,
+          ollama_base_url: document.getElementById("set-ollama-url").value,
+          ollama_model: document.getElementById("set-ollama-model").value,
+          ollama_auto_mode: document.getElementById("set-ollama-auto-mode").value,
+          ollama_prompt: document.getElementById("set-ollama-prompt").value,
+        }),
+      });
+      showToast("시스템 및 AI 설정이 저장되었습니다.", "ok");
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  });
+  on("test-ollama-btn", "click", async () => {
+    const url = document.getElementById("set-ollama-url").value.trim();
+    const out = document.getElementById("ollama-models-result");
+    out.textContent = "Ollama 연결 확인 중...";
+    const res = await api(`/api/settings/ollama/models?base_url=${encodeURIComponent(url)}`);
+    if (res.ok) {
+      out.innerHTML = `✅ 연결 성공! 설치된 모델: ${res.models.length ? res.models.map((m) => `<button type="button" class="cve-chip ollama-pick" data-m="${esc(m)}">${esc(m)}</button>`).join(" ") : "없음"}`;
+      out.querySelectorAll(".ollama-pick").forEach((b) => {
+        b.addEventListener("click", () => { document.getElementById("set-ollama-model").value = b.dataset.m; });
+      });
+    } else {
+      out.textContent = `⚠️ 연결 실패: ${res.error}`;
+    }
+  });
+  on("save-auth-toggle-btn", "click", async () => {
+    await api("/api/settings", {
+      method: "PUT",
+      body: JSON.stringify({ auth_enabled: document.getElementById("set-auth-enabled").checked }),
+    });
+    showToast("대시보드 인증 설정이 적용되었습니다.", "ok");
+    await checkAuthAndBoot();
+  });
+  on("change-password-form", "submit", async (e) => {
+    e.preventDefault();
+    try {
+      await api("/api/auth/change-password", {
+        method: "POST",
+        body: JSON.stringify({
+          current_password: document.getElementById("pw-current").value,
+          new_password: document.getElementById("pw-new").value,
+        }),
+      });
+      document.getElementById("change-password-form").reset();
+      showToast("비밀번호가 변경되었습니다.", "ok");
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  });
+  on("db-import-form", "submit", async (e) => {
+    e.preventDefault();
+    const fileInput = document.getElementById("db-import-file");
+    const file = fileInput?.files?.[0];
+    if (!file) {
+      showToast("복원할 SQLite(.db) 파일을 선택해 주세요.", "error");
+      return;
+    }
+    if (!confirm("현재 데이터베이스를 선택한 백업 파일로 덮어씌웁니다. (기존 DB는 .db.bak으로 자동 백업됩니다.) 계속할까요?")) {
+      return;
+    }
+    const fd = new FormData();
+    fd.append("file", file);
+    try {
+      const res = await apiUpload("/api/settings/db/import", fd);
+      document.getElementById("db-import-form").reset();
+      const s = res.summary || {};
+      showToast(`DB 복원 완료! (피드 ${s.feeds} · 공지 ${s.articles} · 자산 ${s.asset_profiles} · CVE ${s.cve_cache})`, "ok");
+      await checkAuthAndBoot();
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  });
+
+  // Modal close buttons
+  document.querySelectorAll("[data-close]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.getElementById(btn.dataset.close)?.classList.add("hidden");
+    });
+  });
+
+  // Browser back/forward deep-link support
+  window.addEventListener("popstate", () => {
+    if (state.auth.authenticated) {
+      applyCurrentRoute();
+    }
+  });
+}
+
+document.addEventListener("DOMContentLoaded", () => {
+  initTheme();
+  try {
+    bindEvents();
+  } catch (err) {
+    console.error("bindEvents error:", err);
+  }
+  checkAuthAndBoot().catch((err) => {
+    console.error("boot error:", err);
+    showToast(`초기화 오류: ${err.message}`, "error");
+  });
+});

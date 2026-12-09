@@ -1,0 +1,361 @@
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterator
+
+from app.config import settings
+from app.security import hash_password
+
+DEFAULT_FEEDS: list[dict[str, Any]] = [
+    {
+        "name": "보호나라 보안공지",
+        "source_group": "보호나라",
+        "url": "https://www.boho.or.kr/kr/rss.do?bbsId=B0000133",
+        "enabled": 1,
+    },
+    {
+        "name": "보호나라 취약점 정보",
+        "source_group": "보호나라",
+        "url": "https://www.boho.or.kr/kr/rss.do?bbsId=B0000302",
+        "enabled": 1,
+    },
+    {
+        "name": "보호나라 보고서/가이드",
+        "source_group": "보호나라",
+        "url": "https://www.boho.or.kr/kr/rss.do?bbsId=B0000127",
+        "enabled": 1,
+    },
+    {
+        "name": "보호나라 공지사항",
+        "source_group": "보호나라",
+        "url": "https://www.boho.or.kr/kr/rss.do?bbsId=B0000132",
+        "enabled": 0,
+    },
+    {
+        "name": "보호나라 사이버위협 경보단계",
+        "source_group": "보호나라",
+        "url": "https://www.boho.or.kr/kr/rss.do?bbsId=B0000342",
+        "enabled": 1,
+    },
+    {
+        "name": "KNVD 보안공지",
+        "source_group": "KNVD",
+        "url": "https://knvd.krcert.or.kr/rss/security/notice",
+        "enabled": 1,
+    },
+    {
+        "name": "KNVD 공개된 취약점",
+        "source_group": "KNVD",
+        "url": "https://knvd.krcert.or.kr/rss/security/info",
+        "enabled": 1,
+    },
+    {
+        "name": "KISA 공지사항",
+        "source_group": "KISA",
+        "url": "https://www.kisa.or.kr/rss/401",
+        "enabled": 1,
+    },
+    {
+        "name": "KISA 보도자료",
+        "source_group": "KISA",
+        "url": "https://www.kisa.or.kr/rss/402",
+        "enabled": 0,
+    },
+]
+
+DEFAULT_URGENT_KEYWORDS = "긴급,심각,원격 코드 실행,RCE,제로데이,0-day,치명적,CVE,권고,침해,권한 상승,임의 코드 실행"
+
+DEFAULT_OLLAMA_PROMPT = (
+    "당신은 한국어 사이버 보안 분석가입니다. 아래 보안 취약점 공지를 실무자가 즉시 파악할 수 있도록 "
+    "정확히 3줄의 불릿(-)으로 요약하세요.\n"
+    "- 1줄: 영향 대상 제품/OS/버전\n"
+    "- 2줄: 취약점 핵심 원인 및 위험도\n"
+    "- 3줄: 권장 조치 사항(패치/업데이트/완화방안)\n"
+    "불필요한 인사말 없이 3줄만 간결하게 작성하세요."
+)
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+class Database:
+    def __init__(self, db_path: Path | None = None) -> None:
+        self._db_path = db_path or settings.db_path
+        self._lock = threading.RLock()
+
+    @property
+    def db_path(self) -> Path:
+        return self._db_path
+
+    def configure(self, db_path: Path) -> None:
+        self._db_path = Path(db_path).resolve()
+        self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.init_db()
+
+    @contextmanager
+    def connection(self) -> Iterator[sqlite3.Connection]:
+        self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        with self._lock:
+            conn = sqlite3.connect(str(self._db_path), timeout=30, check_same_thread=False)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA foreign_keys=ON")
+            try:
+                yield conn
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+
+    def init_db(self) -> None:
+        with self.connection() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS feeds (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    source_group TEXT NOT NULL DEFAULT '사용자 정의',
+                    url TEXT NOT NULL UNIQUE,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    initialized INTEGER NOT NULL DEFAULT 0,
+                    last_fetched_at TEXT,
+                    last_status TEXT DEFAULT 'pending',
+                    last_error TEXT DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS articles (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    feed_id INTEGER NOT NULL,
+                    guid_hash TEXT NOT NULL UNIQUE,
+                    title TEXT NOT NULL,
+                    link TEXT NOT NULL,
+                    raw_summary TEXT DEFAULT '',
+                    ai_summary TEXT DEFAULT '',
+                    published_at TEXT NOT NULL,
+                    fetched_at TEXT NOT NULL,
+                    is_urgent INTEGER NOT NULL DEFAULT 0,
+                    matched_keywords TEXT DEFAULT '',
+                    cve_ids TEXT DEFAULT '',
+                    affected_assets_json TEXT DEFAULT '[]',
+                    FOREIGN KEY (feed_id) REFERENCES feeds(id) ON DELETE CASCADE
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_articles_published ON articles(published_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_articles_feed ON articles(feed_id);
+                CREATE INDEX IF NOT EXISTS idx_articles_urgent ON articles(is_urgent);
+
+                CREATE TABLE IF NOT EXISTS asset_profiles (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    tag TEXT NOT NULL UNIQUE,
+                    description TEXT DEFAULT '',
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    package_count INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS asset_packages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    profile_id INTEGER NOT NULL,
+                    raw_line TEXT NOT NULL,
+                    package_name TEXT NOT NULL,
+                    normalized_product TEXT NOT NULL,
+                    version TEXT DEFAULT '',
+                    release TEXT DEFAULT '',
+                    arch TEXT DEFAULT '',
+                    FOREIGN KEY (profile_id) REFERENCES asset_profiles(id) ON DELETE CASCADE
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_asset_packages_profile ON asset_packages(profile_id);
+                CREATE INDEX IF NOT EXISTS idx_asset_packages_product ON asset_packages(normalized_product);
+
+                CREATE TABLE IF NOT EXISTS cve_cache (
+                    cve_id TEXT PRIMARY KEY,
+                    cvss_score REAL,
+                    cvss_severity TEXT DEFAULT 'UNKNOWN',
+                    cvss_vector TEXT DEFAULT '',
+                    cwe_ids TEXT DEFAULT '',
+                    description TEXT DEFAULT '',
+                    affected_products_json TEXT DEFAULT '[]',
+                    references_json TEXT DEFAULT '[]',
+                    ai_summary TEXT DEFAULT '',
+                    source TEXT DEFAULT '',
+                    published_at TEXT DEFAULT '',
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS channels (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    platform TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    config_json TEXT NOT NULL DEFAULT '{}',
+                    include_keywords TEXT DEFAULT '',
+                    exclude_keywords TEXT DEFAULT '',
+                    feed_ids_json TEXT DEFAULT '[]',
+                    asset_tags_json TEXT DEFAULT '[]',
+                    notify_urgent_only INTEGER NOT NULL DEFAULT 0,
+                    notify_asset_only INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS delivery_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    article_id INTEGER,
+                    channel_id INTEGER,
+                    channel_name TEXT NOT NULL DEFAULT '',
+                    platform TEXT NOT NULL DEFAULT '',
+                    target_title TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL,
+                    error_message TEXT DEFAULT '',
+                    sent_at TEXT NOT NULL,
+                    FOREIGN KEY (article_id) REFERENCES articles(id) ON DELETE SET NULL,
+                    FOREIGN KEY (channel_id) REFERENCES channels(id) ON DELETE SET NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_delivery_logs_sent ON delivery_logs(sent_at DESC);
+
+                CREATE TABLE IF NOT EXISTS app_settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS users (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    username TEXT NOT NULL UNIQUE,
+                    password_hash TEXT NOT NULL,
+                    salt TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                """
+            )
+
+            now = utc_now_iso()
+            # Seed default RSS feeds only if feeds table is empty
+            existing_feeds = conn.execute("SELECT COUNT(*) AS cnt FROM feeds").fetchone()["cnt"]
+            if existing_feeds == 0:
+                for feed in DEFAULT_FEEDS:
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO feeds (name, source_group, url, enabled, initialized, created_at)
+                        VALUES (?, ?, ?, ?, 0, ?)
+                        """,
+                        (feed["name"], feed["source_group"], feed["url"], feed["enabled"], now),
+                    )
+
+            # Seed default settings
+            defaults = {
+                "poll_interval_minutes": str(settings.poll_interval_minutes),
+                "urgent_keywords": DEFAULT_URGENT_KEYWORDS,
+                "auth_enabled": "true" if settings.auth_enabled else "false",
+                "ollama_enabled": "true" if settings.ollama_enabled else "false",
+                "ollama_base_url": settings.ollama_base_url,
+                "ollama_model": settings.ollama_model,
+                "ollama_auto_mode": "urgent",  # off | urgent | all
+                "ollama_prompt": DEFAULT_OLLAMA_PROMPT,
+                "nvd_api_key": settings.nvd_api_key,
+                "skip_initial_sync_notifications": "true",
+                "auto_cve_enrich": "true",
+                "auto_cve_max_per_article": "5",
+            }
+            for k, v in defaults.items():
+                conn.execute(
+                    "INSERT OR IGNORE INTO app_settings (key, value) VALUES (?, ?)",
+                    (k, v),
+                )
+
+            # Seed admin account from env if configured and no user exists yet
+            if settings.admin_username and settings.admin_password:
+                user_cnt = conn.execute("SELECT COUNT(*) AS cnt FROM users").fetchone()["cnt"]
+                if user_cnt == 0:
+                    pw_hash, salt = hash_password(settings.admin_password)
+                    conn.execute(
+                        "INSERT INTO users (username, password_hash, salt, created_at) VALUES (?, ?, ?, ?)",
+                        (settings.admin_username, pw_hash, salt, now),
+                    )
+
+    # ---------- Settings helpers ----------
+    def get_setting(self, key: str, default: str = "") -> str:
+        with self.connection() as conn:
+            row = conn.execute("SELECT value FROM app_settings WHERE key = ?", (key,)).fetchone()
+            return row["value"] if row else default
+
+    def get_all_settings(self) -> dict[str, str]:
+        with self.connection() as conn:
+            rows = conn.execute("SELECT key, value FROM app_settings").fetchall()
+            return {r["key"]: r["value"] for r in rows}
+
+    def set_setting(self, key: str, value: str) -> None:
+        with self.connection() as conn:
+            conn.execute(
+                "INSERT INTO app_settings (key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key, str(value)),
+            )
+
+    def set_settings(self, items: dict[str, str]) -> None:
+        with self.connection() as conn:
+            for k, v in items.items():
+                conn.execute(
+                    "INSERT INTO app_settings (key, value) VALUES (?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (k, str(v)),
+                )
+
+    # ---------- User helpers ----------
+    def has_any_user(self) -> bool:
+        with self.connection() as conn:
+            row = conn.execute("SELECT COUNT(*) AS cnt FROM users").fetchone()
+            return bool(row and row["cnt"] > 0)
+
+    def get_user_by_username(self, username: str) -> dict[str, Any] | None:
+        with self.connection() as conn:
+            row = conn.execute("SELECT * FROM users WHERE username = ?", (username,)).fetchone()
+            return dict(row) if row else None
+
+    def get_user_by_id(self, user_id: int) -> dict[str, Any] | None:
+        with self.connection() as conn:
+            row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+            return dict(row) if row else None
+
+    def create_user(self, username: str, password: str) -> dict[str, Any]:
+        pw_hash, salt = hash_password(password)
+        now = utc_now_iso()
+        with self.connection() as conn:
+            cur = conn.execute(
+                "INSERT INTO users (username, password_hash, salt, created_at) VALUES (?, ?, ?, ?)",
+                (username.strip(), pw_hash, salt, now),
+            )
+            row = conn.execute("SELECT id, username, created_at FROM users WHERE id = ?", (cur.lastrowid,)).fetchone()
+            return dict(row)
+
+    def update_user_password(self, user_id: int, new_password: str) -> None:
+        pw_hash, salt = hash_password(new_password)
+        with self.connection() as conn:
+            conn.execute(
+                "UPDATE users SET password_hash = ?, salt = ? WHERE id = ?",
+                (pw_hash, salt, user_id),
+            )
+
+    # ---------- Generic row helpers ----------
+    @staticmethod
+    def parse_json_field(raw: str | None, default: Any) -> Any:
+        if not raw:
+            return default
+        try:
+            return json.loads(raw)
+        except Exception:
+            return default
+
+
+db = Database()

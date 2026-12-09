@@ -1,0 +1,208 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+from typing import Any
+
+import httpx
+
+from app.database import db
+from app.services.asset_matcher import format_asset_impact_report, format_asset_impact_summary
+from app.services.command_handler import handle_bot_command
+
+logger = logging.getLogger(__name__)
+
+
+def build_discord_article_payload(article: dict[str, Any]) -> dict[str, Any]:
+    """Build a Discord Webhook Embed JSON payload for a security advisory."""
+    urgent = bool(article.get("is_urgent"))
+    assets = article.get("affected_assets") or []
+    asset_report = format_asset_impact_report(assets)
+
+    if assets:
+        color = 0xDC2626  # Red - direct asset impact
+    elif urgent:
+        color = 0xEA580C  # Orange-red - urgent
+    elif "취약점" in (article.get("feed_name") or "") or article.get("cve_ids"):
+        color = 0xF59E0B  # Amber - vulnerability
+    else:
+        color = 0x3B82F6  # Blue - general notice
+
+    title_prefix = "🚨 [긴급] " if urgent else "🛡️ "
+    summary = (article.get("ai_summary") or article.get("raw_summary") or "").strip()
+    if len(summary) > 1500:
+        summary = summary[:1499].rstrip() + "…"
+
+    fields: list[dict[str, Any]] = [
+        {"name": "출처", "value": article.get("feed_name") or article.get("source_group") or "KISA", "inline": True},
+        {"name": "게시일", "value": (article.get("published_at") or "")[:16].replace("T", " "), "inline": True},
+    ]
+    enriched = article.get("enriched_cves") or []
+    if enriched:
+        cve_lines = [
+            f"`{c['cve_id']}` (CVSS {c['cvss_score']:.1f} {c.get('cvss_severity', '')})"
+            if isinstance(c.get("cvss_score"), (int, float))
+            else f"`{c['cve_id']}`"
+            for c in enriched[:5]
+        ]
+        fields.append({"name": "관련 CVE (CVSS)", "value": ", ".join(cve_lines)[:1000], "inline": False})
+    elif article.get("cve_ids"):
+        fields.append({"name": "관련 CVE", "value": f"`{article['cve_ids'][:200]}`", "inline": False})
+
+    if asset_report:
+        fields.append({"name": "🎯 영향 받는 내 자산 및 조치 권고", "value": asset_report[:1024], "inline": False})
+    if article.get("matched_keywords"):
+        fields.append({"name": "매칭 키워드", "value": article["matched_keywords"][:200], "inline": True})
+
+    embed = {
+        "title": f"{title_prefix}{article.get('title', '')}"[:256],
+        "url": article.get("link") or None,
+        "description": summary or "원문 링크를 통해 상세 내용을 확인하세요.",
+        "color": color,
+        "fields": fields,
+        "footer": {"text": "VulnWatch · 보호나라 / KNVD / KISA 보안 알림"},
+    }
+    return {
+        "username": "VulnWatch 보안봇",
+        "embeds": [embed],
+    }
+
+
+def build_discord_cve_payload(cve_data: dict[str, Any]) -> dict[str, Any]:
+    cve_id = cve_data.get("cve_id", "")
+    score = cve_data.get("cvss_score")
+    sev = (cve_data.get("cvss_severity") or "UNKNOWN").upper()
+    color_map = {"CRITICAL": 0xDC2626, "HIGH": 0xEA580C, "MEDIUM": 0xF59E0B, "LOW": 0x3B82F6}
+    color = color_map.get(sev, 0x6366F1)
+
+    asset_report = format_asset_impact_report(cve_data.get("affected_assets") or [])
+    related = cve_data.get("related_articles") or []
+    nvd_url = cve_data.get("nvd_url") or f"https://nvd.nist.gov/vuln/detail/{cve_id}"
+    primary_url = (related[0].get("link") if related and related[0].get("link") else nvd_url)
+
+    fields: list[dict[str, Any]] = [
+        {"name": "CVSS 점수", "value": f"{score:.1f} ({sev})" if isinstance(score, (int, float)) else sev, "inline": True},
+        {"name": "데이터 출처", "value": cve_data.get("source") or "NVD", "inline": True},
+    ]
+    if cve_data.get("cwe_ids"):
+        fields.append({"name": "CWE", "value": cve_data["cwe_ids"][:200], "inline": True})
+    if asset_report:
+        fields.append({"name": "🎯 영향 받는 내 자산 및 조치 권고", "value": asset_report[:1024], "inline": False})
+
+    if related:
+        kor_lines: list[str] = []
+        for a in related[:5]:
+            src = a.get("source_group") or a.get("feed_name") or "국내공지"
+            title = a.get("title") or ""
+            link = a.get("link") or ""
+            dt = (a.get("published_at") or "")[:10]
+            if link:
+                kor_lines.append(f"▶ **[{src}]** [{title}]({link}) `{dt}`")
+            else:
+                kor_lines.append(f"▶ **[{src}]** {title} `{dt}`")
+        fields.append(
+            {
+                "name": "📌 국내 보호나라 · KISA 공지 (바로가기)",
+                "value": "\n".join(kor_lines)[:1024],
+                "inline": False,
+            }
+        )
+
+    fields.append({"name": "🌐 NVD 영문 원문", "value": f"[{cve_id} NVD 상세 보기]({nvd_url})", "inline": False})
+
+    embed = {
+        "title": f"🔍 [CVE 요약] {cve_id}",
+        "url": primary_url,
+        "description": (cve_data.get("ai_summary") or cve_data.get("description") or "")[:1800],
+        "color": color,
+        "fields": fields,
+        "footer": {"text": "VulnWatch · CVE 분석 리포트"},
+    }
+    return {"username": "VulnWatch 보안봇", "embeds": [embed]}
+
+
+async def send_discord_webhook(webhook_url: str, payload: dict[str, Any]) -> None:
+    url = (webhook_url or "").strip()
+    if not url:
+        raise ValueError("Discord Webhook URL을 입력해야 합니다.")
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        resp = await client.post(url, json=payload)
+        if resp.status_code not in {200, 204}:
+            raise RuntimeError(f"Discord Webhook 전송 실패 (HTTP {resp.status_code}): {resp.text[:200]}")
+
+
+class DiscordBotManager:
+    """Optional background manager for interactive Discord bot commands (!latest, !cve, !asset, etc.)."""
+
+    def __init__(self) -> None:
+        self._tasks: dict[str, asyncio.Task[Any]] = {}
+        self._clients: dict[str, Any] = {}
+
+    async def reload(self) -> None:
+        desired_tokens: set[str] = set()
+        with db.connection() as conn:
+            rows = conn.execute(
+                "SELECT id, config_json FROM channels WHERE platform = 'discord' AND enabled = 1"
+            ).fetchall()
+        for row in rows:
+            cfg = db.parse_json_field(row["config_json"], {})
+            tok = (cfg.get("bot_token") or "").strip()
+            if tok and cfg.get("enable_bot", False):
+                desired_tokens.add(tok)
+
+        for tok in list(self._tasks.keys()):
+            if tok not in desired_tokens:
+                await self._stop_token(tok)
+
+        for tok in desired_tokens:
+            if tok not in self._tasks or self._tasks[tok].done():
+                self._tasks[tok] = asyncio.create_task(self._run_bot(tok))
+
+    async def _stop_token(self, token: str) -> None:
+        client = self._clients.pop(token, None)
+        if client is not None:
+            try:
+                await client.close()
+            except Exception:
+                pass
+        task = self._tasks.pop(token, None)
+        if task is not None:
+            task.cancel()
+
+    async def stop_all(self) -> None:
+        for tok in list(self._tasks.keys()):
+            await self._stop_token(tok)
+
+    async def _run_bot(self, token: str) -> None:
+        try:
+            import discord
+        except ImportError:
+            logger.warning("discord.py not installed; skipping interactive Discord bot")
+            return
+
+        intents = discord.Intents.default()
+        intents.message_content = True
+        client = discord.Client(intents=intents)
+        self._clients[token] = client
+
+        @client.event
+        async def on_message(message: Any) -> None:
+            if message.author == client.user:
+                return
+            content = (message.content or "").strip()
+            if not content:
+                return
+            if content.startswith(("!", "/")) or content.upper().startswith("CVE-"):
+                reply = await handle_bot_command(content, fmt="discord")
+                await message.channel.send(reply[:1990])
+
+        try:
+            logger.info("Starting interactive Discord bot worker")
+            await client.start(token)
+        except asyncio.CancelledError:
+            await client.close()
+        except Exception as exc:
+            logger.warning("Discord bot stopped with error: %s", exc)
+
+
+discord_bot_manager = DiscordBotManager()

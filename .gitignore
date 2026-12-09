@@ -1,0 +1,36 @@
+# Virtual environments & Python caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Database, runtime data, backups & secrets (NEVER commit)
+data/
+*.db
+*.db-shm
+*.db-wal
+*.db.bak
+*.sqlite
+*.sqlite3
+.secret_key
+.env
+.env.*
+!.env.example
+
+# Exported asset/DB backup files
+vulnwatch_backup_*.db
+vulnwatch_assets_backup.json
+vulnwatch_assets_all.csv
+*_rpm_qa.txt
+*_packages.csv
+*_asset.json
+
+# IDE & OS artifacts
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

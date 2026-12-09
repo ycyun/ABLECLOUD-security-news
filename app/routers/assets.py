@@ -1,0 +1,491 @@
+from __future__ import annotations
+
+import csv
+import io
+import json
+import re
+from typing import Any
+from urllib.parse import quote
+
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Response, UploadFile, status
+from pydantic import BaseModel, Field
+
+from app.database import db, utc_now_iso
+from app.services.asset_matcher import rescan_all_articles
+from app.services.cve_service import count_impacted_cves_by_tag
+from app.services.rpm_parser import get_search_terms, parse_rpm_list
+from app.security import require_auth
+
+router = APIRouter(prefix="/api/assets", tags=["assets"], dependencies=[Depends(require_auth)])
+
+_SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._\-\uac00-\ud7a3]+")
+
+
+def _safe_file_stem(name: str) -> str:
+    cleaned = _SAFE_FILENAME_RE.sub("_", (name or "asset").strip()).strip("._")
+    return cleaned or "asset"
+
+
+def _attachment_response(content: bytes, media_type: str, filename: str) -> Response:
+    ascii_fallback = re.sub(r"[^A-Za-z0-9._-]", "_", filename) or "export.txt"
+    encoded = quote(filename)
+    return Response(
+        content=content,
+        media_type=media_type,
+        headers={
+            "Content-Disposition": f"attachment; filename=\"{ascii_fallback}\"; filename*=UTF-8''{encoded}",
+        },
+    )
+
+
+class AssetProfileCreate(BaseModel):
+    tag: str = Field(..., min_length=1, max_length=80)
+    description: str = Field(default="", max_length=300)
+    enabled: bool = True
+    rpm_text: str = Field(default="")
+
+
+class AssetProfileUpdate(BaseModel):
+    tag: str | None = Field(default=None, min_length=1, max_length=80)
+    description: str | None = Field(default=None, max_length=300)
+    enabled: bool | None = None
+
+
+class RpmImportRequest(BaseModel):
+    rpm_text: str = Field(..., min_length=1)
+    replace_existing: bool = True
+
+
+class RpmPreviewRequest(BaseModel):
+    rpm_text: str = Field(default="")
+
+
+def _replace_profile_packages(profile_id: int, rpm_text: str, replace_existing: bool = True) -> int:
+    parsed = parse_rpm_list(rpm_text)
+    now = utc_now_iso()
+    with db.connection() as conn:
+        if replace_existing:
+            conn.execute("DELETE FROM asset_packages WHERE profile_id = ?", (profile_id,))
+        for pkg in parsed:
+            conn.execute(
+                """
+                INSERT INTO asset_packages (
+                    profile_id, raw_line, package_name, normalized_product, version, release, arch
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    profile_id,
+                    pkg.raw_line,
+                    pkg.package_name,
+                    pkg.normalized_product,
+                    pkg.version,
+                    pkg.release,
+                    pkg.arch,
+                ),
+            )
+        cnt = conn.execute("SELECT COUNT(*) AS c FROM asset_packages WHERE profile_id = ?", (profile_id,)).fetchone()["c"]
+        conn.execute(
+            "UPDATE asset_profiles SET package_count = ?, updated_at = ? WHERE id = ?",
+            (cnt, now, profile_id),
+        )
+    return cnt
+
+
+@router.get("")
+def list_asset_profiles() -> list[dict[str, Any]]:
+    cve_counts_by_tag, _ = count_impacted_cves_by_tag()
+    with db.connection() as conn:
+        rows = conn.execute("SELECT * FROM asset_profiles ORDER BY tag ASC").fetchall()
+        results: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            d["enabled"] = bool(d["enabled"])
+            impacted_articles = conn.execute(
+                "SELECT COUNT(*) AS c FROM articles WHERE affected_assets_json LIKE ?",
+                (f'%"{d["tag"]}"%',),
+            ).fetchone()["c"]
+            d["impacted_article_count"] = impacted_articles
+            d["impacted_cve_count"] = cve_counts_by_tag.get(d["tag"], 0)
+            results.append(d)
+    return results
+
+
+@router.post("/preview-rpm")
+def preview_rpm_parse(body: RpmPreviewRequest) -> dict[str, Any]:
+    parsed = parse_rpm_list(body.rpm_text)
+    products = sorted({p.normalized_product for p in parsed if get_search_terms(p.normalized_product)})
+    return {
+        "total_packages": len(parsed),
+        "trackable_products_count": len(products),
+        "sample_products": products[:30],
+        "sample_packages": [
+            {
+                "raw_line": p.raw_line,
+                "package_name": p.package_name,
+                "normalized_product": p.normalized_product,
+                "version": p.version,
+                "arch": p.arch,
+                "search_terms": get_search_terms(p.normalized_product),
+            }
+            for p in parsed[:25]
+        ],
+    }
+
+
+@router.post("", status_code=status.HTTP_201_CREATED)
+def create_asset_profile(body: AssetProfileCreate) -> dict[str, Any]:
+    tag = body.tag.strip()
+    now = utc_now_iso()
+    try:
+        with db.connection() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO asset_profiles (tag, description, enabled, package_count, created_at, updated_at)
+                VALUES (?, ?, ?, 0, ?, ?)
+                """,
+                (tag, body.description.strip(), 1 if body.enabled else 0, now, now),
+            )
+            profile_id = cur.lastrowid
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"자산 태그를 생성할 수 없습니다(중복 태그 확인): {exc}") from exc
+
+    pkg_count = 0
+    rescan_info = None
+    if body.rpm_text.strip():
+        pkg_count = _replace_profile_packages(profile_id, body.rpm_text, replace_existing=True)
+        rescan_info = rescan_all_articles()
+
+    with db.connection() as conn:
+        row = conn.execute("SELECT * FROM asset_profiles WHERE id = ?", (profile_id,)).fetchone()
+    d = dict(row)
+    d["enabled"] = bool(d["enabled"])
+    d["package_count"] = pkg_count
+    if rescan_info:
+        d["rescan"] = rescan_info
+    return d
+
+
+@router.put("/{profile_id}")
+def update_asset_profile(profile_id: int, body: AssetProfileUpdate) -> dict[str, Any]:
+    now = utc_now_iso()
+    with db.connection() as conn:
+        existing = conn.execute("SELECT * FROM asset_profiles WHERE id = ?", (profile_id,)).fetchone()
+        if not existing:
+            raise HTTPException(status_code=404, detail="자산 태그를 찾을 수 없습니다.")
+        tag = body.tag.strip() if body.tag is not None else existing["tag"]
+        desc = body.description.strip() if body.description is not None else existing["description"]
+        enabled = (1 if body.enabled else 0) if body.enabled is not None else existing["enabled"]
+        conn.execute(
+            "UPDATE asset_profiles SET tag = ?, description = ?, enabled = ?, updated_at = ? WHERE id = ?",
+            (tag, desc, enabled, now, profile_id),
+        )
+        row = conn.execute("SELECT * FROM asset_profiles WHERE id = ?", (profile_id,)).fetchone()
+
+    rescan_all_articles()
+    d = dict(row)
+    d["enabled"] = bool(d["enabled"])
+    return d
+
+
+@router.delete("/{profile_id}")
+def delete_asset_profile(profile_id: int) -> dict[str, Any]:
+    with db.connection() as conn:
+        cur = conn.execute("DELETE FROM asset_profiles WHERE id = ?", (profile_id,))
+        if cur.rowcount == 0:
+            raise HTTPException(status_code=404, detail="자산 태그를 찾을 수 없습니다.")
+    rescan_all_articles()
+    return {"ok": True}
+
+
+@router.post("/{profile_id}/import-rpm")
+def import_rpm_packages(profile_id: int, body: RpmImportRequest) -> dict[str, Any]:
+    with db.connection() as conn:
+        existing = conn.execute("SELECT id, tag FROM asset_profiles WHERE id = ?", (profile_id,)).fetchone()
+    if not existing:
+        raise HTTPException(status_code=404, detail="자산 태그를 찾을 수 없습니다.")
+
+    count = _replace_profile_packages(profile_id, body.rpm_text, replace_existing=body.replace_existing)
+    rescan = rescan_all_articles()
+    return {"ok": True, "profile_id": profile_id, "tag": existing["tag"], "package_count": count, "rescan": rescan}
+
+
+@router.get("/{profile_id}/packages")
+def list_profile_packages(
+    profile_id: int,
+    search: str = Query(default=""),
+    limit: int = Query(default=200, ge=1, le=1000),
+) -> list[dict[str, Any]]:
+    with db.connection() as conn:
+        exists = conn.execute("SELECT id FROM asset_profiles WHERE id = ?", (profile_id,)).fetchone()
+        if not exists:
+            raise HTTPException(status_code=404, detail="자산 태그를 찾을 수 없습니다.")
+        if search.strip():
+            like = f"%{search.strip()}%"
+            rows = conn.execute(
+                """
+                SELECT * FROM asset_packages
+                WHERE profile_id = ? AND (package_name LIKE ? OR normalized_product LIKE ? OR raw_line LIKE ?)
+                ORDER BY normalized_product ASC, package_name ASC
+                LIMIT ?
+                """,
+                (profile_id, like, like, like, limit),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT * FROM asset_packages
+                WHERE profile_id = ?
+                ORDER BY normalized_product ASC, package_name ASC
+                LIMIT ?
+                """,
+                (profile_id, limit),
+            ).fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["search_terms"] = get_search_terms(d["normalized_product"])
+        out.append(d)
+    return out
+
+
+@router.post("/rescan")
+def rescan_articles_endpoint() -> dict[str, Any]:
+    return {"ok": True, **rescan_all_articles()}
+
+
+@router.get("/export/all")
+def export_all_assets(format: str = Query(default="json", pattern="^(json|csv)$")) -> Response:
+    with db.connection() as conn:
+        profiles = conn.execute("SELECT * FROM asset_profiles ORDER BY tag ASC").fetchall()
+        bundle: list[dict[str, Any]] = []
+        for p in profiles:
+            pkgs = conn.execute(
+                """
+                SELECT raw_line, package_name, normalized_product, version, release, arch
+                FROM asset_packages
+                WHERE profile_id = ?
+                ORDER BY normalized_product ASC, package_name ASC
+                """,
+                (p["id"],),
+            ).fetchall()
+            bundle.append(
+                {
+                    "tag": p["tag"],
+                    "description": p["description"],
+                    "enabled": bool(p["enabled"]),
+                    "package_count": p["package_count"],
+                    "updated_at": p["updated_at"],
+                    "packages": [dict(r) for r in pkgs],
+                }
+            )
+
+    if format == "csv":
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(["tag", "description", "normalized_product", "package_name", "version", "release", "arch", "raw_line"])
+        for item in bundle:
+            for pkg in item["packages"]:
+                writer.writerow(
+                    [
+                        item["tag"],
+                        item["description"],
+                        pkg["normalized_product"],
+                        pkg["package_name"],
+                        pkg["version"],
+                        pkg["release"],
+                        pkg["arch"],
+                        pkg["raw_line"],
+                    ]
+                )
+        return _attachment_response(
+            buf.getvalue().encode("utf-8-sig"),
+            "text/csv; charset=utf-8",
+            "vulnwatch_assets_all.csv",
+        )
+
+    payload = {"exported_at": utc_now_iso(), "profile_count": len(bundle), "profiles": bundle}
+    return _attachment_response(
+        json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8"),
+        "application/json; charset=utf-8",
+        "vulnwatch_assets_backup.json",
+    )
+
+
+@router.post("/import/all")
+async def import_all_assets(
+    file: UploadFile = File(...),
+    mode: str = Form(default="merge"),
+) -> dict[str, Any]:
+    """Import asset profiles from a JSON file exported by /api/assets/export/all or /{id}/export?format=json."""
+    if mode not in {"merge", "replace"}:
+        raise HTTPException(status_code=400, detail="mode는 'merge' 또는 'replace'여야 합니다.")
+
+    raw = await file.read()
+    if not raw or len(raw) > 50 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="유효한 JSON 파일을 업로드해 주세요 (최대 50MB).")
+
+    try:
+        data = json.loads(raw.decode("utf-8-sig"))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"JSON 파싱 실패: {exc}") from exc
+
+    # Support both full bundle {"profiles": [...]} and single-asset export {"tag": ..., "packages": [...]}
+    if isinstance(data, dict) and isinstance(data.get("profiles"), list):
+        profiles_in = data["profiles"]
+    elif isinstance(data, dict) and data.get("tag") and isinstance(data.get("packages"), list):
+        profiles_in = [data]
+    elif isinstance(data, list):
+        profiles_in = data
+    else:
+        raise HTTPException(status_code=400, detail="지원하지 않는 자산 JSON 형식입니다.")
+
+    now = utc_now_iso()
+    imported_profiles = 0
+    imported_packages = 0
+
+    with db.connection() as conn:
+        if mode == "replace":
+            conn.execute("DELETE FROM asset_profiles")
+
+        for item in profiles_in:
+            if not isinstance(item, dict):
+                continue
+            tag = str(item.get("tag") or "").strip()
+            if not tag:
+                continue
+            desc = str(item.get("description") or "").strip()
+            enabled = 1 if item.get("enabled", True) else 0
+
+            existing = conn.execute("SELECT id FROM asset_profiles WHERE tag = ?", (tag,)).fetchone()
+            if existing:
+                profile_id = existing["id"]
+                conn.execute(
+                    "UPDATE asset_profiles SET description = ?, enabled = ?, updated_at = ? WHERE id = ?",
+                    (desc, enabled, now, profile_id),
+                )
+                conn.execute("DELETE FROM asset_packages WHERE profile_id = ?", (profile_id,))
+            else:
+                cur = conn.execute(
+                    """
+                    INSERT INTO asset_profiles (tag, description, enabled, package_count, created_at, updated_at)
+                    VALUES (?, ?, ?, 0, ?, ?)
+                    """,
+                    (tag, desc, enabled, now, now),
+                )
+                profile_id = cur.lastrowid
+
+            # Prefer re-parsing raw lines through current rpm_parser so normalization stays up to date
+            raw_lines: list[str] = []
+            if isinstance(item.get("packages"), list):
+                for pkg in item["packages"]:
+                    if isinstance(pkg, dict) and pkg.get("raw_line"):
+                        raw_lines.append(str(pkg["raw_line"]))
+                    elif isinstance(pkg, str) and pkg.strip():
+                        raw_lines.append(pkg.strip())
+            elif isinstance(item.get("rpm_text"), str):
+                raw_lines = item["rpm_text"].splitlines()
+
+            parsed = parse_rpm_list("\n".join(raw_lines))
+            for pkg in parsed:
+                conn.execute(
+                    """
+                    INSERT INTO asset_packages (
+                        profile_id, raw_line, package_name, normalized_product, version, release, arch
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        profile_id,
+                        pkg.raw_line,
+                        pkg.package_name,
+                        pkg.normalized_product,
+                        pkg.version,
+                        pkg.release,
+                        pkg.arch,
+                    ),
+                )
+
+            conn.execute(
+                "UPDATE asset_profiles SET package_count = ?, updated_at = ? WHERE id = ?",
+                (len(parsed), now, profile_id),
+            )
+            imported_profiles += 1
+            imported_packages += len(parsed)
+
+    rescan = rescan_all_articles()
+    return {
+        "ok": True,
+        "mode": mode,
+        "imported_profiles": imported_profiles,
+        "imported_packages": imported_packages,
+        "rescan": rescan,
+    }
+
+
+@router.get("/{profile_id}/export")
+def export_single_asset(
+    profile_id: int,
+    format: str = Query(default="txt", pattern="^(txt|csv|json)$"),
+) -> Response:
+    with db.connection() as conn:
+        prof = conn.execute("SELECT * FROM asset_profiles WHERE id = ?", (profile_id,)).fetchone()
+        if not prof:
+            raise HTTPException(status_code=404, detail="자산 태그를 찾을 수 없습니다.")
+        pkgs = conn.execute(
+            """
+            SELECT raw_line, package_name, normalized_product, version, release, arch
+            FROM asset_packages
+            WHERE profile_id = ?
+            ORDER BY package_name ASC, version ASC
+            """,
+            (profile_id,),
+        ).fetchall()
+
+    stem = _safe_file_stem(prof["tag"])
+    pkg_dicts = [dict(r) for r in pkgs]
+
+    if format == "txt":
+        content = "\n".join(p["raw_line"] for p in pkg_dicts)
+        if content:
+            content += "\n"
+        return _attachment_response(
+            content.encode("utf-8"),
+            "text/plain; charset=utf-8",
+            f"{stem}_rpm_qa.txt",
+        )
+
+    if format == "csv":
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(["tag", "normalized_product", "package_name", "version", "release", "arch", "raw_line"])
+        for pkg in pkg_dicts:
+            writer.writerow(
+                [
+                    prof["tag"],
+                    pkg["normalized_product"],
+                    pkg["package_name"],
+                    pkg["version"],
+                    pkg["release"],
+                    pkg["arch"],
+                    pkg["raw_line"],
+                ]
+            )
+        return _attachment_response(
+            buf.getvalue().encode("utf-8-sig"),
+            "text/csv; charset=utf-8",
+            f"{stem}_packages.csv",
+        )
+
+    payload = {
+        "exported_at": utc_now_iso(),
+        "tag": prof["tag"],
+        "description": prof["description"],
+        "enabled": bool(prof["enabled"]),
+        "package_count": prof["package_count"],
+        "updated_at": prof["updated_at"],
+        "packages": pkg_dicts,
+    }
+    return _attachment_response(
+        json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8"),
+        "application/json; charset=utf-8",
+        f"{stem}_asset.json",
+    )

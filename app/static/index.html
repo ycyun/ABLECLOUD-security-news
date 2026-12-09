@@ -1,0 +1,710 @@
+<!DOCTYPE html>
+<html lang="ko" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VulnWatch — 보호나라 · KISA 보안 취약점 알림 봇 & 대시보드</title>
+  <link rel="stylesheet" href="/static/css/styles.css?v=20261209b" />
+</head>
+<body>
+  <!-- Auth Overlay (Setup / Login) -->
+  <div id="auth-overlay" class="auth-overlay hidden">
+    <div class="auth-card">
+      <div class="auth-logo">
+        <span class="logo-shield">🛡️</span>
+        <div>
+          <h1>VulnWatch</h1>
+          <p>보호나라 · KNVD · KISA 보안 취약점 관제 & 알림 봇</p>
+        </div>
+      </div>
+      <h2 id="auth-title">로그인</h2>
+      <p id="auth-subtitle" class="muted">관리자 계정으로 로그인하세요.</p>
+      <form id="auth-form" class="form-stack">
+        <label class="field">
+          <span>아이디</span>
+          <input id="auth-username" type="text" required autocomplete="username" placeholder="admin" />
+        </label>
+        <label class="field">
+          <span>비밀번호</span>
+          <input id="auth-password" type="password" required autocomplete="current-password" placeholder="••••••" />
+        </label>
+        <div id="auth-error" class="error-box hidden"></div>
+        <button id="auth-submit" type="submit" class="btn btn-primary btn-full">로그인</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- Main Application Shell -->
+  <div id="app-shell" class="app-shell hidden">
+    <aside class="sidebar">
+      <div class="sidebar-brand">
+        <span class="logo-shield">🛡️</span>
+        <div>
+          <div class="brand-name">VulnWatch</div>
+          <div class="brand-sub">KISA · 보호나라 · CVE</div>
+        </div>
+      </div>
+
+      <nav class="nav-menu">
+        <a class="nav-item active" href="/" data-tab="dashboard">
+          <span class="nav-icon">📰</span>
+          <span>보안 피드</span>
+          <span id="nav-badge-urgent" class="nav-badge danger hidden">0</span>
+        </a>
+        <a class="nav-item" href="/cve" data-tab="cve">
+          <span class="nav-icon">🔍</span>
+          <span>CVE 분석 · 조회</span>
+        </a>
+        <a class="nav-item" href="/assets" data-tab="assets">
+          <span class="nav-icon">🎯</span>
+          <span>자산 / rpm -qa</span>
+          <span id="nav-badge-assets" class="nav-badge accent hidden">0</span>
+        </a>
+        <a class="nav-item" href="/feeds" data-tab="feeds">
+          <span class="nav-icon">📡</span>
+          <span>RSS 피드 관리</span>
+        </a>
+        <a class="nav-item" href="/channels" data-tab="channels">
+          <span class="nav-icon">🤖</span>
+          <span>봇 채널 설정</span>
+        </a>
+        <a class="nav-item" href="/logs" data-tab="logs">
+          <span class="nav-icon">📋</span>
+          <span>발송 이력 로그</span>
+        </a>
+        <a class="nav-item" href="/admin" data-tab="settings">
+          <span class="nav-icon">⚙️</span>
+          <span>관리자 메뉴</span>
+        </a>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="user-pill">
+          <span class="status-dot online"></span>
+          <span id="current-username">admin</span>
+        </div>
+        <div class="sidebar-actions">
+          <button id="theme-toggle" class="btn btn-ghost btn-sm" title="다크/라이트 테마 전환">🌗 테마</button>
+          <button id="logout-btn" class="btn btn-ghost btn-sm hidden">로그아웃</button>
+        </div>
+      </div>
+    </aside>
+
+    <div class="main-area">
+      <header class="topbar">
+        <div class="topbar-left">
+          <h1 id="page-title">보안 피드 대시보드</h1>
+          <span id="last-sync-label" class="muted small">마지막 동기화: 확인 중...</span>
+        </div>
+        <div class="topbar-right">
+          <form id="quick-cve-form" class="quick-cve-form">
+            <input id="quick-cve-input" type="text" placeholder="빠른 CVE 조회 (예: CVE-2024-3094)" />
+            <button type="submit" class="btn btn-secondary btn-sm">CVE 조회</button>
+          </form>
+          <button id="sync-all-btn" class="btn btn-primary">⟳ 전체 RSS 수집</button>
+        </div>
+      </header>
+
+      <main class="content">
+        <!-- TAB 1: DASHBOARD -->
+        <section id="tab-dashboard" class="tab-panel active">
+          <div class="kpi-grid">
+            <div class="kpi-card">
+              <div class="kpi-label">누적 보안 공지</div>
+              <div id="kpi-total" class="kpi-value">0</div>
+              <div id="kpi-today" class="kpi-sub">오늘 수집: 0건</div>
+            </div>
+            <div class="kpi-card kpi-danger">
+              <div class="kpi-label">긴급 / 주요 취약점</div>
+              <div id="kpi-urgent" class="kpi-value">0</div>
+              <div class="kpi-sub">긴급 키워드 자동 탐지</div>
+            </div>
+            <div class="kpi-card kpi-accent">
+              <div class="kpi-label">🎯 내 자산 영향 공지</div>
+              <div id="kpi-asset-impact" class="kpi-value">0</div>
+              <div id="kpi-asset-profiles" class="kpi-sub">활성 자산 태그: 0개</div>
+            </div>
+            <div class="kpi-card kpi-success">
+              <div class="kpi-label">활성 채널 · 발송 성공률</div>
+              <div id="kpi-channels" class="kpi-value">0</div>
+              <div id="kpi-success-rate" class="kpi-sub">성공률 100%</div>
+            </div>
+          </div>
+
+          <div class="toolbar card">
+            <div class="filter-pills" id="source-filter-pills">
+              <button class="pill active" data-source="">전체</button>
+              <button class="pill" data-source="보호나라">보호나라</button>
+              <button class="pill" data-source="KNVD">KNVD</button>
+              <button class="pill" data-source="KISA">KISA</button>
+              <button class="pill" data-source="사용자 정의">사용자 정의</button>
+            </div>
+            <div class="toolbar-controls">
+              <select id="asset-tag-filter" class="select-input">
+                <option value="">모든 자산 태그</option>
+                <option value="__ANY__">🎯 내 자산 영향 공지만</option>
+              </select>
+              <label class="checkbox-inline">
+                <input type="checkbox" id="urgent-only-toggle" />
+                <span>🚨 긴급만</span>
+              </label>
+              <input id="article-search-input" type="search" class="search-input" placeholder="제목, 본문, CVE 검색..." />
+            </div>
+          </div>
+
+          <div id="articles-list" class="articles-list"></div>
+          <div id="articles-pagination" class="pagination"></div>
+        </section>
+
+        <!-- TAB 2: CVE ANALYZER -->
+        <section id="tab-cve" class="tab-panel">
+          <div class="card cve-search-card">
+            <h3>🔍 특정 CVE 번호 직접 조회 · 한국어 요약</h3>
+            <p class="muted small">NIST NVD API 2.0, CVE.org, 수집된 보호나라·KISA 공지 및 등록된 <code>rpm -qa</code> 자산 태그를 통합 분석합니다.</p>
+            <form id="cve-lookup-form" class="inline-form">
+              <input id="cve-lookup-input" type="text" placeholder="CVE 번호 입력 (예: CVE-2024-3094, CVE-2021-44228)" required />
+              <button type="submit" class="btn btn-primary">조회 및 요약</button>
+            </form>
+          </div>
+
+          <div id="cve-detail-container" class="hidden"></div>
+
+          <div class="card">
+            <div class="card-header-row">
+              <div>
+                <h3>🔖 수집된 공지 속 CVE별 모아보기</h3>
+                <p class="muted small">보호나라 · KNVD · KISA RSS 피드에서 자동 추출되었거나 직접 조회한 CVE 목록입니다.</p>
+              </div>
+              <div class="inline-actions">
+                <select id="cve-asset-tag-filter" class="select-input">
+                  <option value="">모든 자산 태그</option>
+                  <option value="__ANY__">🎯 내 자산 영향 CVE만</option>
+                </select>
+                <div class="col-picker-wrap">
+                  <button type="button" id="cve-col-picker-btn" class="btn btn-secondary btn-sm">⚙️ 컬럼 선택</button>
+                  <div id="cve-col-picker-menu" class="col-picker-menu hidden"></div>
+                </div>
+                <button id="cve-batch-cvss-btn" class="btn btn-secondary btn-sm" title="미조회(UNKNOWN) CVE의 CVSS 점수 및 영향 버전을 NVD/CVE.org에서 일괄 수집">⚡ CVSS 일괄 조회</button>
+                <button id="cve-batch-summary-btn" class="btn btn-primary btn-sm" title="미요약 CVE의 한국어 요약을 일괄 생성">🧠 요약 일괄 생성</button>
+                <input id="cve-list-search" type="search" class="search-input" placeholder="CVE 번호·패키지·자산 검색..." />
+              </div>
+            </div>
+            <div id="cve-batch-banner" class="batch-banner hidden">
+              <div class="batch-banner-top">
+                <span id="cve-batch-text">일괄 작업 진행 중...</span>
+                <button id="cve-batch-cancel-btn" class="btn btn-danger-ghost btn-sm">중지</button>
+              </div>
+              <div class="progress-track">
+                <div id="cve-batch-bar" class="progress-fill" style="width: 0%"></div>
+              </div>
+            </div>
+            <div id="cve-table-wrap" class="table-wrap"></div>
+          </div>
+        </section>
+
+        <!-- TAB 3: ASSETS / RPM -QA -->
+        <section id="tab-assets" class="tab-panel">
+          <div class="split-grid">
+            <div class="card">
+              <div class="card-header-row">
+                <div>
+                  <h3>🎯 자산 태그 등록 (<code>rpm -qa</code>)</h3>
+                  <p class="muted small">서버/VM 릴리즈 태그(예: <code>v4.0.1-ccvm</code>, <code>v4.0.2-scvm</code>)별로 <code>rpm -qa</code> 결과를 붙여넣거나 파일로 업로드하세요.</p>
+                </div>
+              </div>
+              <form id="asset-create-form" class="form-stack">
+                <div class="form-row-2">
+                  <label class="field">
+                    <span>자산 태그명 *</span>
+                    <input id="asset-tag-input" type="text" required placeholder="예: v4.0.1-ccvm" />
+                  </label>
+                  <label class="field">
+                    <span>설명 (선택)</span>
+                    <input id="asset-desc-input" type="text" placeholder="예: CCVM 운영 서버 이미지" />
+                  </label>
+                </div>
+                <div class="field">
+                  <label for="asset-rpm-text"><code>rpm -qa</code> 또는 비-RPM 기술스택 목록 붙여넣기 (파일 업로드 가능)</label>
+                  <div class="file-upload-row">
+                    <input id="asset-rpm-file" type="file" accept=".txt,.log,.list" />
+                    <button type="button" id="preview-rpm-btn" class="btn btn-secondary btn-sm">파싱 미리보기</button>
+                  </div>
+                  <textarea id="asset-rpm-text" rows="8" placeholder="openssl-3.0.7-27.el9_4.x86_64&#10;httpd-2.4.57-8.el9.x86_64&#10;spring-boot-4.1.1&#10;spring-framework:6.2.3&#10;django==5.1.2&#10;next@15.1.0"></textarea>
+                </div>
+                <div id="rpm-preview-box" class="preview-box hidden"></div>
+                <button type="submit" class="btn btn-primary">자산 태그 저장 & 공지 스캔</button>
+              </form>
+            </div>
+
+            <div class="card">
+              <div class="card-header-row">
+                <div>
+                  <h3>등록된 자산 태그 목록</h3>
+                  <p class="muted small">공지나 CVE에 매칭되면 해당 태그가 자동으로 표시됩니다.</p>
+                </div>
+                <div class="inline-actions">
+                  <button type="button" id="open-asset-import-btn" class="btn btn-primary btn-sm">⬆ 전체 JSON 가져오기</button>
+                  <a class="btn btn-secondary btn-sm" href="/api/assets/export/all?format=json" download>⬇ 전체 JSON</a>
+                  <a class="btn btn-secondary btn-sm" href="/api/assets/export/all?format=csv" download>⬇ 전체 CSV</a>
+                  <button id="rescan-assets-btn" class="btn btn-secondary btn-sm">⟳ 기존 공지 재스캔</button>
+                </div>
+              </div>
+              <div id="asset-profiles-list" class="stack-list"></div>
+            </div>
+          </div>
+
+          <div id="asset-packages-card" class="card hidden">
+            <div class="card-header-row">
+              <div>
+                <h3 id="asset-packages-title">패키지 상세 목록</h3>
+                <p id="asset-packages-sub" class="muted small"></p>
+              </div>
+              <div class="inline-actions">
+                <input id="asset-pkg-search" type="search" class="search-input" placeholder="패키지 검색..." />
+                <a id="asset-export-txt-btn" class="btn btn-secondary btn-sm" href="#" download>⬇ TXT</a>
+                <a id="asset-export-csv-btn" class="btn btn-secondary btn-sm" href="#" download>⬇ CSV</a>
+                <button id="asset-reimport-btn" class="btn btn-secondary btn-sm">rpm -qa 갱신</button>
+                <button id="asset-close-pkg-btn" class="btn btn-ghost btn-sm">닫기</button>
+              </div>
+            </div>
+            <div id="asset-packages-table" class="table-wrap"></div>
+          </div>
+        </section>
+
+        <!-- TAB 4: RSS FEEDS -->
+        <section id="tab-feeds" class="tab-panel">
+          <div class="card">
+            <div class="card-header-row">
+              <div>
+                <h3>📡 RSS 피드 목록</h3>
+                <p class="muted small">보호나라 · KNVD · KISA 공식 RSS 피드가 기본 내장되어 있으며, 사용자 정의 RSS도 추가할 수 있습니다.</p>
+              </div>
+              <button id="open-add-feed-btn" class="btn btn-primary">+ 사용자 RSS 추가</button>
+            </div>
+            <div id="feeds-table-wrap" class="table-wrap"></div>
+          </div>
+        </section>
+
+        <!-- TAB 5: CHANNELS & BOTS -->
+        <section id="tab-channels" class="tab-panel">
+          <div class="card info-banner">
+            <div>
+              <strong>💡 Synology Chat 양방향 명령어 (Outgoing Webhook) 콜백 URL</strong>
+              <p class="muted small">시놀로지 챗 통합 설정에서 Outgoing Webhook URL을 아래 주소로 등록하고, 발급된 토큰을 Synology 채널 설정에 입력하면 채팅방에서 <code>/latest</code>, <code>/cve CVE-2024-3094</code>, <code>/asset v4.0.1-ccvm</code> 등을 바로 사용할 수 있습니다.</p>
+            </div>
+            <div class="copy-box">
+              <code id="synology-callback-url"></code>
+              <button id="copy-synology-url-btn" class="btn btn-secondary btn-sm">복사</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header-row">
+              <div>
+                <h3>🤖 메신저 봇 알림 채널</h3>
+                <p class="muted small">Telegram, Discord, Synology Chat 채널을 여러 개 등록하고 채널별 키워드·자산 태그·피드 필터를 다르게 적용할 수 있습니다.</p>
+              </div>
+              <button id="open-add-channel-btn" class="btn btn-primary">+ 알림 채널 추가</button>
+            </div>
+            <div id="channels-grid" class="channels-grid"></div>
+          </div>
+        </section>
+
+        <!-- TAB 6: DELIVERY LOGS -->
+        <section id="tab-logs" class="tab-panel">
+          <div class="card">
+            <div class="card-header-row">
+              <div>
+                <h3>📋 알림 발송 이력 & 오류 로그</h3>
+                <p class="muted small">각 메신저 채널로 전송된 성공/실패 기록을 확인하고 실패 항목을 재전송합니다.</p>
+              </div>
+              <div class="inline-actions">
+                <select id="log-status-filter" class="select-input">
+                  <option value="">전체 상태</option>
+                  <option value="sent">성공</option>
+                  <option value="failed">실패</option>
+                </select>
+                <select id="log-platform-filter" class="select-input">
+                  <option value="">전체 플랫폼</option>
+                  <option value="telegram">Telegram</option>
+                  <option value="discord">Discord</option>
+                  <option value="synology">Synology Chat</option>
+                </select>
+                <button id="refresh-logs-btn" class="btn btn-secondary btn-sm">새로고침</button>
+                <button id="clear-logs-btn" class="btn btn-danger-ghost btn-sm">로그 비우기</button>
+              </div>
+            </div>
+            <div id="logs-table-wrap" class="table-wrap"></div>
+          </div>
+        </section>
+
+        <!-- TAB 7: SETTINGS -->
+        <section id="tab-settings" class="tab-panel">
+          <div class="split-grid">
+            <form id="general-settings-form" class="card form-stack">
+              <h3>⏱️ 수집 스케줄 · 키워드 · API 설정</h3>
+              <label class="field">
+                <span>자동 RSS 수집 주기 (분)</span>
+                <input id="set-poll-interval" type="number" min="1" max="1440" value="15" />
+              </label>
+              <label class="field">
+                <span>긴급 판별 키워드 (쉼표 구분)</span>
+                <textarea id="set-urgent-keywords" rows="3"></textarea>
+              </label>
+              <label class="field">
+                <span>NIST NVD API Key (선택 — 미입력 시 무료 기본 한도)</span>
+                <input id="set-nvd-key" type="text" placeholder="미입력 시 무료 API 사용" />
+              </label>
+              <label class="checkbox-inline">
+                <input id="set-skip-initial" type="checkbox" checked />
+                <span>최초 피드 동기화 시 과거 공지 알림 발송 생략 (스팸 방지)</span>
+              </label>
+              <label class="checkbox-inline">
+                <input id="set-auto-cve-enrich" type="checkbox" checked />
+                <span>신규 RSS 공지에서 CVE 발견 시 자동 CVSS 조회 · 요약 · 자산 정밀 대조 후 봇 발송</span>
+              </label>
+              <label class="field">
+                <span>공지 1건당 자동 CVE 분석 최대 개수 (1~20)</span>
+                <input id="set-auto-cve-max" type="number" min="1" max="20" value="5" />
+              </label>
+
+              <hr class="divider" />
+              <h3>🧠 Ollama AI 3줄 요약 설정</h3>
+              <label class="checkbox-inline">
+                <input id="set-ollama-enabled" type="checkbox" />
+                <span>Ollama AI 요약 활성화 (오프라인 시 원문 구조화 요약으로 자동 폴백)</span>
+              </label>
+              <div class="form-row-2">
+                <label class="field">
+                  <span>Ollama 서버 URL</span>
+                  <input id="set-ollama-url" type="text" placeholder="http://localhost:11434" />
+                </label>
+                <div class="field">
+                  <label for="set-ollama-model">모델명</label>
+                  <div class="inline-actions">
+                    <input id="set-ollama-model" type="text" placeholder="llama3.2" />
+                    <button type="button" id="test-ollama-btn" class="btn btn-secondary btn-sm">연결·모델조회</button>
+                  </div>
+                </div>
+              </div>
+              <div id="ollama-models-result" class="muted small"></div>
+              <label class="field">
+                <span>자동 요약 적용 범위</span>
+                <select id="set-ollama-auto-mode" class="select-input">
+                  <option value="urgent">긴급 또는 내 자산 영향 공지만 자동 요약</option>
+                  <option value="all">모든 신규 공지 자동 요약</option>
+                  <option value="off">수동 클릭 시에만 요약</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>요약 프롬프트</span>
+                <textarea id="set-ollama-prompt" rows="4"></textarea>
+              </label>
+
+              <button type="submit" class="btn btn-primary">시스템 · AI 설정 저장</button>
+            </form>
+
+            <div class="stack-list">
+              <div class="card form-stack">
+                <h3>🔄 CVE 일괄 재조회 · 요약 새로고침</h3>
+                <p class="muted small">전체, 특정 기간, 또는 직접 선택한 CVE의 CVSS 점수·보호나라 표·AI 요약을 일괄 새로고침합니다.</p>
+
+                <label class="field">
+                  <span>재조회 대상 범위</span>
+                  <select id="admin-cve-scope" class="select-input">
+                    <option value="all">모든 CVE (수집 · 캐시 전체)</option>
+                    <option value="date_range">특정 기간 CVE (게시일 기준)</option>
+                    <option value="selected">직접 선택한 CVE</option>
+                  </select>
+                </label>
+
+                <div id="admin-cve-date-box" class="form-row-2 hidden">
+                  <label class="field">
+                    <span>시작일</span>
+                    <input id="admin-cve-from" type="date" />
+                  </label>
+                  <label class="field">
+                    <span>종료일</span>
+                    <input id="admin-cve-to" type="date" />
+                  </label>
+                </div>
+
+                <div id="admin-cve-select-box" class="form-stack hidden">
+                  <div class="inline-actions">
+                    <input id="admin-cve-picker-search" type="search" class="search-input" style="flex:1" placeholder="목록에서 CVE 검색..." />
+                    <button type="button" id="admin-cve-select-all" class="btn btn-secondary btn-sm">전체 선택</button>
+                    <button type="button" id="admin-cve-select-none" class="btn btn-ghost btn-sm">선택 해제</button>
+                  </div>
+                  <div id="admin-cve-picker-list" class="checkbox-grid" style="max-height:170px"></div>
+                  <label class="field">
+                    <span>또는 CVE 번호 직접 입력 (쉼표 / 줄바꿈 구분)</span>
+                    <textarea id="admin-cve-manual" rows="2" placeholder="CVE-2026-84786, CVE-2026-98232"></textarea>
+                  </label>
+                </div>
+
+                <label class="checkbox-inline">
+                  <input id="admin-cve-force" type="checkbox" checked />
+                  <span>이미 캐시된 CVE도 강제 새로고침 (NVD · CVE.org · Red Hat · 보호나라 표 재수집)</span>
+                </label>
+
+                <div class="inline-actions">
+                  <button type="button" id="admin-batch-cvss-btn" class="btn btn-secondary btn-sm">⚡ CVSS · 영향표 일괄 재조회</button>
+                  <button type="button" id="admin-batch-summary-btn" class="btn btn-primary btn-sm">🧠 요약 일괄 새로고침</button>
+                </div>
+
+                <div id="admin-cve-batch-banner" class="batch-banner hidden" style="margin-bottom:0">
+                  <div class="batch-banner-top">
+                    <span id="admin-cve-batch-text">일괄 작업 진행 중...</span>
+                    <button type="button" id="admin-cve-batch-cancel-btn" class="btn btn-danger-ghost btn-sm">중지</button>
+                  </div>
+                  <div class="progress-track">
+                    <div id="admin-cve-batch-bar" class="progress-fill" style="width: 0%"></div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="card form-stack">
+                <h3>🔐 대시보드 접근 보안</h3>
+                <label class="checkbox-inline">
+                  <input id="set-auth-enabled" type="checkbox" />
+                  <span>웹 대시보드 로그인 인증 활성화</span>
+                </label>
+                <button id="save-auth-toggle-btn" class="btn btn-secondary btn-sm">인증 설정 적용</button>
+              </div>
+
+              <form id="change-password-form" class="card form-stack">
+                <h3>🔑 관리자 비밀번호 변경</h3>
+                <label class="field">
+                  <span>현재 비밀번호</span>
+                  <input id="pw-current" type="password" required />
+                </label>
+                <label class="field">
+                  <span>새 비밀번호 (4자 이상)</span>
+                  <input id="pw-new" type="password" required minlength="4" />
+                </label>
+                <button type="submit" class="btn btn-primary">비밀번호 변경</button>
+              </form>
+
+              <div class="card form-stack">
+                <h3>💾 데이터베이스 백업 · 복원 (SQLite)</h3>
+                <p class="muted small">피드, 수집 공지, 자산 태그, CVE 캐시, 채널 설정, 로그가 모두 포함된 SQLite DB를 통째로 내보내거나 복원합니다. (복원 전 기존 DB는 <code>.db.bak</code>으로 자동 백업됩니다.)</p>
+                <div class="inline-actions">
+                  <a class="btn btn-secondary btn-sm" href="/api/settings/db/export" download>⬇ 현재 DB 내보내기 (.db)</a>
+                </div>
+                <hr class="divider" />
+                <form id="db-import-form" class="form-stack">
+                  <div class="field">
+                    <label for="db-import-file">백업 DB 파일 선택 (<code>.db</code>)</label>
+                    <input id="db-import-file" type="file" accept=".db,.sqlite,.sqlite3" required />
+                  </div>
+                  <button type="submit" class="btn btn-danger-ghost btn-sm">⬆ 선택한 DB 파일로 복원</button>
+                </form>
+              </div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Modal: Add RSS Feed -->
+  <div id="feed-modal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>📡 사용자 정의 RSS 피드 추가</h3>
+        <button class="modal-close" data-close="feed-modal">&times;</button>
+      </div>
+      <form id="feed-form" class="form-stack">
+        <label class="field">
+          <span>피드 이름 *</span>
+          <input id="feed-name" type="text" required placeholder="예: CISA Advisories" />
+        </label>
+        <label class="field">
+          <span>출처 그룹</span>
+          <input id="feed-group" type="text" value="사용자 정의" />
+        </label>
+        <label class="field">
+          <span>RSS URL *</span>
+          <input id="feed-url" type="url" required placeholder="https://..." />
+        </label>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" data-close="feed-modal">취소</button>
+          <button type="submit" class="btn btn-primary">피드 추가</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: Add / Edit Channel -->
+  <div id="channel-modal" class="modal hidden">
+    <div class="modal-card modal-lg">
+      <div class="modal-header">
+        <h3 id="channel-modal-title">🤖 알림 채널 추가</h3>
+        <button class="modal-close" data-close="channel-modal">&times;</button>
+      </div>
+      <form id="channel-form" class="form-stack">
+        <input id="ch-id" type="hidden" />
+        <div class="form-row-2">
+          <label class="field">
+            <span>플랫폼 *</span>
+            <select id="ch-platform" class="select-input">
+              <option value="telegram">Telegram</option>
+              <option value="discord">Discord</option>
+              <option value="synology">Synology Chat</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>채널 이름 *</span>
+            <input id="ch-name" type="text" required placeholder="예: 보안팀 텔레그램" />
+          </label>
+        </div>
+
+        <!-- Platform-specific fields -->
+        <div id="ch-fields-telegram" class="platform-fields form-stack">
+          <label class="field">
+            <span>Telegram Bot Token (@BotFather)</span>
+            <input id="ch-tg-token" type="text" placeholder="123456789:ABCdef..." />
+          </label>
+          <label class="field">
+            <span>Chat ID (복수 입력 시 쉼표로 구분)</span>
+            <input id="ch-tg-chatid" type="text" placeholder="-1001234567890" />
+          </label>
+          <label class="checkbox-inline">
+            <input id="ch-tg-polling" type="checkbox" checked />
+            <span>양방향 명령어 봇(Long-Polling: /latest, /cve, /asset 등) 활성화</span>
+          </label>
+        </div>
+
+        <div id="ch-fields-discord" class="platform-fields form-stack hidden">
+          <label class="field">
+            <span>Discord Incoming Webhook URL (자동 알림 푸시용)</span>
+            <input id="ch-dc-webhook" type="text" placeholder="https://discord.com/api/webhooks/..." />
+          </label>
+          <label class="field">
+            <span>Discord Bot Token (선택 — 양방향 !latest, !cve 명령어용)</span>
+            <input id="ch-dc-bottoken" type="text" placeholder="선택 입력" />
+          </label>
+          <label class="checkbox-inline">
+            <input id="ch-dc-enablebot" type="checkbox" />
+            <span>Discord 양방향 명령어 봇 활성화 (Message Content Intent 필요)</span>
+          </label>
+        </div>
+
+        <div id="ch-fields-synology" class="platform-fields form-stack hidden">
+          <label class="field">
+            <span>Synology Chat Incoming Webhook URL</span>
+            <input id="ch-syno-webhook" type="text" placeholder="https://NAS_IP:5001/webapi/entry.cgi?api=SYNO.Chat.External&..." />
+          </label>
+          <label class="field">
+            <span>Synology Outgoing Webhook 검증 토큰 (선택 — 채팅방 명령어 응답용)</span>
+            <input id="ch-syno-outtoken" type="text" placeholder="Synology Chat 통합에서 발급된 토큰" />
+          </label>
+          <label class="checkbox-inline">
+            <input id="ch-syno-verifyssl" type="checkbox" />
+            <span>SSL 인증서 검증 사용 (자체 서명 인증서 NAS는 체크 해제 권장)</span>
+          </label>
+        </div>
+
+        <hr class="divider" />
+        <div class="form-row-2">
+          <label class="field">
+            <span>포함 키워드 (비워두면 전체 발송, 쉼표 구분)</span>
+            <input id="ch-include" type="text" placeholder="예: Apache, OpenSSL, Windows" />
+          </label>
+          <label class="field">
+            <span>제외 키워드 (쉼표 구분)</span>
+            <input id="ch-exclude" type="text" placeholder="예: 입찰, 채용" />
+          </label>
+        </div>
+
+        <div class="form-row-2">
+          <label class="field">
+            <span>특정 자산 태그 필터 (비워두면 전체)</span>
+            <div id="ch-asset-tags-picker" class="checkbox-grid"></div>
+          </label>
+          <label class="field">
+            <span>구독 피드 필터 (비워두면 전체 피드)</span>
+            <div id="ch-feeds-picker" class="checkbox-grid"></div>
+          </label>
+        </div>
+
+        <div class="inline-actions">
+          <label class="checkbox-inline">
+            <input id="ch-enabled" type="checkbox" checked />
+            <span>채널 활성화</span>
+          </label>
+          <label class="checkbox-inline">
+            <input id="ch-urgent-only" type="checkbox" />
+            <span>🚨 긴급 공지만 수신</span>
+          </label>
+          <label class="checkbox-inline">
+            <input id="ch-asset-only" type="checkbox" />
+            <span>🎯 내 자산 영향 공지만 수신</span>
+          </label>
+        </div>
+
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" data-close="channel-modal">취소</button>
+          <button type="submit" class="btn btn-primary">저장</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: Import All Assets JSON -->
+  <div id="asset-import-modal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>⬆ 전체 자산 JSON 가져오기</h3>
+        <button class="modal-close" data-close="asset-import-modal">&times;</button>
+      </div>
+      <form id="asset-import-form" class="form-stack">
+        <p class="muted small"><code>⬇ 전체 JSON</code>으로 내보낸 백업 파일(<code>vulnwatch_assets_backup.json</code>) 또는 개별 자산 JSON 파일을 선택하세요.</p>
+        <div class="field">
+          <label for="asset-import-file">자산 JSON 파일 *</label>
+          <input id="asset-import-file" type="file" accept=".json,application/json" required />
+        </div>
+        <label class="field">
+          <span>가져오기 방식</span>
+          <select id="asset-import-mode" class="select-input">
+            <option value="merge">병합 (기존 태그 유지, 같은 태그만 새 목록으로 갱신)</option>
+            <option value="replace">전체 교체 (기존 자산 태그를 모두 지우고 파일로 복원)</option>
+          </select>
+        </label>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" data-close="asset-import-modal">취소</button>
+          <button type="submit" class="btn btn-primary">가져오기 & 재스캔</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: Re-import rpm -qa -->
+  <div id="reimport-modal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="reimport-modal-title">rpm -qa 목록 갱신</h3>
+        <button class="modal-close" data-close="reimport-modal">&times;</button>
+      </div>
+      <form id="reimport-form" class="form-stack">
+        <input id="reimport-profile-id" type="hidden" />
+        <label class="field">
+          <span>새 <code>rpm -qa</code> 출력 붙여넣기</span>
+          <textarea id="reimport-rpm-text" rows="10" required></textarea>
+        </label>
+        <label class="checkbox-inline">
+          <input id="reimport-replace" type="checkbox" checked />
+          <span>기존 패키지 목록을 새 목록으로 전체 교체</span>
+        </label>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" data-close="reimport-modal">취소</button>
+          <button type="submit" class="btn btn-primary">업데이트 & 재스캔</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div id="toast-container" class="toast-container"></div>
+  <script src="/static/js/app.js?v=20261209b"></script>
+</body>
+</html>

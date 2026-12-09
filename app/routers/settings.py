@@ -1,0 +1,206 @@
+from __future__ import annotations
+
+import sqlite3
+import tempfile
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile
+from pydantic import BaseModel
+
+from app.database import db
+from app.security import is_masked_placeholder, mask_secret, require_auth
+from app.services.summarizer import list_ollama_models
+
+router = APIRouter(prefix="/api/settings", tags=["settings"], dependencies=[Depends(require_auth)])
+
+REQUIRED_DB_TABLES = {"feeds", "articles", "asset_profiles", "app_settings"}
+
+
+class SettingsUpdate(BaseModel):
+    poll_interval_minutes: int | None = None
+    urgent_keywords: str | None = None
+    auth_enabled: bool | None = None
+    ollama_enabled: bool | None = None
+    ollama_base_url: str | None = None
+    ollama_model: str | None = None
+    ollama_auto_mode: str | None = None
+    ollama_prompt: str | None = None
+    nvd_api_key: str | None = None
+    skip_initial_sync_notifications: bool | None = None
+    auto_cve_enrich: bool | None = None
+    auto_cve_max_per_article: int | None = None
+
+
+@router.get("")
+def get_settings() -> dict[str, Any]:
+    raw = db.get_all_settings()
+    nvd_key = raw.get("nvd_api_key", "")
+    return {
+        "poll_interval_minutes": int(raw.get("poll_interval_minutes", "15")),
+        "urgent_keywords": raw.get("urgent_keywords", ""),
+        "auth_enabled": raw.get("auth_enabled", "true").lower() == "true",
+        "ollama_enabled": raw.get("ollama_enabled", "false").lower() == "true",
+        "ollama_base_url": raw.get("ollama_base_url", "http://localhost:11434"),
+        "ollama_model": raw.get("ollama_model", "llama3.2"),
+        "ollama_auto_mode": raw.get("ollama_auto_mode", "urgent"),
+        "ollama_prompt": raw.get("ollama_prompt", ""),
+        "nvd_api_key": mask_secret(nvd_key) if nvd_key else "",
+        "nvd_api_key_set": bool(nvd_key),
+        "skip_initial_sync_notifications": raw.get("skip_initial_sync_notifications", "true").lower() == "true",
+        "auto_cve_enrich": raw.get("auto_cve_enrich", "true").lower() == "true",
+        "auto_cve_max_per_article": int(raw.get("auto_cve_max_per_article", "5")),
+    }
+
+
+@router.put("")
+def update_settings(body: SettingsUpdate) -> dict[str, Any]:
+    updates: dict[str, str] = {}
+    if body.poll_interval_minutes is not None:
+        interval = max(1, min(1440, int(body.poll_interval_minutes)))
+        updates["poll_interval_minutes"] = str(interval)
+    if body.urgent_keywords is not None:
+        updates["urgent_keywords"] = body.urgent_keywords.strip()
+    if body.auth_enabled is not None:
+        updates["auth_enabled"] = "true" if body.auth_enabled else "false"
+    if body.ollama_enabled is not None:
+        updates["ollama_enabled"] = "true" if body.ollama_enabled else "false"
+    if body.ollama_base_url is not None:
+        updates["ollama_base_url"] = body.ollama_base_url.strip().rstrip("/")
+    if body.ollama_model is not None:
+        updates["ollama_model"] = body.ollama_model.strip()
+    if body.ollama_auto_mode is not None and body.ollama_auto_mode in {"off", "urgent", "all"}:
+        updates["ollama_auto_mode"] = body.ollama_auto_mode
+    if body.ollama_prompt is not None:
+        updates["ollama_prompt"] = body.ollama_prompt.strip()
+    if body.skip_initial_sync_notifications is not None:
+        updates["skip_initial_sync_notifications"] = "true" if body.skip_initial_sync_notifications else "false"
+    if body.auto_cve_enrich is not None:
+        updates["auto_cve_enrich"] = "true" if body.auto_cve_enrich else "false"
+    if body.auto_cve_max_per_article is not None:
+        updates["auto_cve_max_per_article"] = str(max(1, min(20, int(body.auto_cve_max_per_article))))
+    if body.nvd_api_key is not None and not is_masked_placeholder(body.nvd_api_key):
+        updates["nvd_api_key"] = body.nvd_api_key.strip()
+
+    if updates:
+        db.set_settings(updates)
+
+    if "poll_interval_minutes" in updates:
+        from app.main import reschedule_poll_job
+
+        reschedule_poll_job(int(updates["poll_interval_minutes"]))
+
+    return get_settings()
+
+
+@router.get("/ollama/models")
+async def get_ollama_models(base_url: str | None = Query(default=None)) -> dict[str, Any]:
+    return await list_ollama_models(base_url=base_url)
+
+
+@router.get("/db/export")
+def export_database() -> Response:
+    """Create a WAL-consistent SQLite backup snapshot and return it as a downloadable .db file."""
+    with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tmp:
+        tmp_path = Path(tmp.name)
+
+    try:
+        with db.connection() as src_conn:
+            dst_conn = sqlite3.connect(str(tmp_path))
+            try:
+                src_conn.backup(dst_conn)
+            finally:
+                dst_conn.close()
+        content = tmp_path.read_bytes()
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    filename = f"vulnwatch_backup_{stamp}.db"
+    return Response(
+        content=content,
+        media_type="application/octet-stream",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@router.post("/db/import")
+async def import_database(file: UploadFile = File(...)) -> dict[str, Any]:
+    """Validate and atomically restore an uploaded SQLite .db backup into the live database."""
+    raw = await file.read()
+    if not raw or len(raw) < 100 or len(raw) > 200 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="유효한 SQLite DB 파일을 업로드해 주세요 (최대 200MB).")
+    if not raw.startswith(b"SQLite format 3\x00"):
+        raise HTTPException(status_code=400, detail="올바른 SQLite 3 데이터베이스 파일이 아닙니다.")
+
+    with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tmp:
+        tmp.write(raw)
+        tmp_path = Path(tmp.name)
+
+    try:
+        # 1. Validate SQLite integrity & required VulnWatch schema
+        try:
+            check_conn = sqlite3.connect(str(tmp_path))
+            try:
+                integrity = check_conn.execute("PRAGMA integrity_check").fetchone()
+                if not integrity or integrity[0] != "ok":
+                    raise HTTPException(status_code=400, detail="손상된 SQLite 데이터베이스 파일입니다.")
+                tables = {
+                    r[0]
+                    for r in check_conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type = 'table'"
+                    ).fetchall()
+                }
+                missing = REQUIRED_DB_TABLES - tables
+                if missing:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"VulnWatch DB 형식이 아닙니다 (누락 테이블: {', '.join(sorted(missing))}).",
+                    )
+            finally:
+                check_conn.close()
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"DB 파일 검증 실패: {exc}") from exc
+
+        # 2. Save automatic safety backup of current live DB, then restore atomically via sqlite3.backup
+        safety_bak = db.db_path.with_suffix(".db.bak")
+        with db.connection() as live_conn:
+            bak_conn = sqlite3.connect(str(safety_bak))
+            try:
+                live_conn.backup(bak_conn)
+            finally:
+                bak_conn.close()
+
+            src_conn = sqlite3.connect(str(tmp_path))
+            try:
+                src_conn.backup(live_conn)
+            finally:
+                src_conn.close()
+
+        # Ensure any newer tables/settings exist after restoring an older backup
+        db.init_db()
+
+        # Reload scheduler interval and messenger workers cleanly
+        from app.main import reschedule_poll_job
+        from app.services.notifiers.discord_bot import discord_bot_manager
+        from app.services.notifiers.telegram import telegram_poller
+
+        interval = int(db.get_setting("poll_interval_minutes", "15") or "15")
+        reschedule_poll_job(interval)
+        await telegram_poller.reload()
+        await discord_bot_manager.reload()
+
+        with db.connection() as conn:
+            summary = {
+                "feeds": conn.execute("SELECT COUNT(*) FROM feeds").fetchone()[0],
+                "articles": conn.execute("SELECT COUNT(*) FROM articles").fetchone()[0],
+                "asset_profiles": conn.execute("SELECT COUNT(*) FROM asset_profiles").fetchone()[0],
+                "channels": conn.execute("SELECT COUNT(*) FROM channels").fetchone()[0],
+                "cve_cache": conn.execute("SELECT COUNT(*) FROM cve_cache").fetchone()[0],
+            }
+        return {"ok": True, "restored_bytes": len(raw), "summary": summary}
+    finally:
+        tmp_path.unlink(missing_ok=True)
