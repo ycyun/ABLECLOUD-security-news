@@ -40,18 +40,41 @@
 
 ---
 
-## Synology NAS / Docker 배포
+## 서버 배포 · GHCR 이미지 · Dockge UI 관리
+
+### 방법 A: 미리 빌드된 GHCR 이미지로 운영 배포 (추천)
+`main` 브랜치에 푸시하면 GitHub Actions(`.github/workflows/docker-publish.yml`)가 `pytest` 통과 후 멀티아키텍처(`linux/amd64`, `linux/arm64`) 이미지를 **`ghcr.io/ycyun/ablecloud-security-news:latest`**로 자동 빌드·발행합니다.
+
+> 💡 **최초 1회 확인**: 첫 빌드 후 GitHub 패키지 설정(`Packages > ablecloud-security-news > Package settings > Change visibility`)에서 `Public`으로 열어 두면 서버에서 별도 로그인 없이 `docker compose pull`이 가능합니다.
+
+```bash
+# 소스 클론 없이 docker-compose.prod.yml만으로 실행 가능
+docker compose -f docker-compose.prod.yml pull
+docker compose -f docker-compose.prod.yml up -d
+```
+
+### 방법 B: Dockge Web UI로 Compose 관리
+1. 서버에 Dockge 설치 (`deploy/dockge-compose.yml` 참고):
+   ```bash
+   sudo mkdir -p /opt/stacks /opt/dockge
+   cp deploy/dockge-compose.yml /opt/dockge/compose.yaml
+   cd /opt/dockge && docker compose up -d
+   ```
+2. `http://<서버IP>:5001` 접속 → **+ Compose** 클릭 → 스택명 `vulnwatch` 입력 → `docker-compose.prod.yml` 내용 붙여넣기 → **Deploy**.
+3. 이후 새 코드가 푸시되면 Dockge 화면에서 **Update** 버튼 한 번으로 최신 GHCR 이미지를 받아 자동 재배포됩니다.
+
+### 방법 C: 로컬 소스에서 직접 빌드 (Synology NAS / 개발용)
 
 ```bash
 cp .env.example .env
-# 운영 모드
+# 운영 모드 (로컬 빌드)
 docker compose up -d --build
 
 # Hot Reload 개발 모드 (이미지 재빌드 없이 ./app 수정 즉시 반영)
 docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d
 ```
 - `./data` 폴더에 SQLite DB(`vulnwatch.db`)와 세션 키가 영구 보관됩니다.
-- Synology Container Manager에서는 프로젝트 생성 후 `docker-compose.yml`을 지정하면 됩니다.
+- Synology Container Manager에서는 프로젝트 생성 후 `docker-compose.yml`(또는 `docker-compose.prod.yml`)을 지정하면 됩니다.
 
 ---
 

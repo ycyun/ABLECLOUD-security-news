@@ -1,0 +1,22 @@
+# Dockge — 경량 Docker Compose 전용 Web UI 설치 파일
+# 서버 설치 예시:
+#   sudo mkdir -p /opt/stacks /opt/dockge
+#   cp deploy/dockge-compose.yml /opt/dockge/compose.yaml
+#   cd /opt/dockge && docker compose up -d
+# 접속: http://<서버IP>:5001 (외부 노출 시 Tailscale Serve 사용 권장: tailscale serve --bg http://127.0.0.1:5001)
+services:
+  dockge:
+    image: louislam/dockge:1
+    container_name: dockge
+    restart: unless-stopped
+    ports:
+      # 로컬/Tailscale 전용으로 묶으려면 "127.0.0.1:5001:5001" 로 변경하세요.
+      - "5001:5001"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./data:/app/data
+      # 호스트 경로와 컨테이너 내부 경로를 반드시 동일하게 유지해야 합니다.
+      - /opt/stacks:/opt/stacks
+    environment:
+      - DOCKGE_STACKS_DIR=/opt/stacks
+      - TZ=Asia/Seoul

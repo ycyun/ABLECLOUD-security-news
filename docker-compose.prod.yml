@@ -1,0 +1,27 @@
+# 운영 서버 / Dockge / Portainer 배포용 docker-compose (미리 빌드된 GHCR 이미지 사용)
+# 사용법:
+#   docker compose -f docker-compose.prod.yml pull
+#   docker compose -f docker-compose.prod.yml up -d
+services:
+  vulnwatch:
+    image: ghcr.io/ycyun/ablecloud-security-news:latest
+    container_name: vulnwatch-bot
+    restart: unless-stopped
+    ports:
+      - "${APP_PORT:-8000}:8000"
+    environment:
+      - TZ=Asia/Seoul
+      - DATA_DIR=/app/data
+      - DB_PATH=/app/data/vulnwatch.db
+      - AUTH_ENABLED=${AUTH_ENABLED:-true}
+      - ADMIN_USERNAME=${ADMIN_USERNAME:-}
+      - ADMIN_PASSWORD=${ADMIN_PASSWORD:-}
+      - POLL_INTERVAL_MINUTES=${POLL_INTERVAL_MINUTES:-15}
+      - OLLAMA_ENABLED=${OLLAMA_ENABLED:-false}
+      - OLLAMA_BASE_URL=${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+      - OLLAMA_MODEL=${OLLAMA_MODEL:-llama3.2}
+      - NVD_API_KEY=${NVD_API_KEY:-}
+    volumes:
+      - ./data:/app/data
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
