@@ -15,6 +15,7 @@ KNOWN_ARCHES = {
     "armv7hl",
     "arm64",
     "amd64",
+    "all",
     "src",
 }
 
@@ -322,6 +323,18 @@ PRODUCT_ALIASES: dict[str, list[str]] = {
     "synology": ["synology", "dsm"],
 }
 
+# Debian `dpkg -l` row: status(2-3 chars)  name(:arch)?  (epoch:)?version(-rev)?  arch  description...
+_DPKG_LIST_RE = re.compile(
+    r"^(?P<status>[a-zA-Z]{2,3})\s+"
+    r"(?P<name>[A-Za-z0-9][A-Za-z0-9.+\-]+)(?::(?P<pkg_arch>[A-Za-z0-9_-]+))?\s+"
+    r"(?:(?P<epoch>\d+):)?(?P<ver_full>[0-9][A-Za-z0-9._+:~-]*)\s+"
+    r"(?P<arch>[A-Za-z0-9_-]+)(?:\s+.*)?$"
+)
+# Debian `dpkg-query -W` tab-separated row: "package(:arch)?\t(epoch:)?version(-rev)?"
+_DPKG_TSV_RE = re.compile(
+    r"^(?P<name>[A-Za-z0-9][A-Za-z0-9.+\-]+)(?::(?P<pkg_arch>[A-Za-z0-9_-]+))?\t+"
+    r"(?:(?P<epoch>\d+):)?(?P<ver_full>[0-9][A-Za-z0-9._+:~-]*)$"
+)
 # Exact RPM pattern: name-version-release(.arch)?
 _RPM_NEVRA_RE = re.compile(
     r"^(?:(?P<epoch>\d+):)?(?P<name>[A-Za-z0-9_.+~-]+)-(?P<version>[0-9][A-Za-z0-9._+~]*)-(?P<release>[A-Za-z0-9._+~]+)$"
@@ -330,13 +343,26 @@ _RPM_NEVRA_RE = re.compile(
 _NAME_DASH_VER_RE = re.compile(
     r"^(?P<name>[A-Za-z][A-Za-z0-9_.+\-]*?)-(?:v)?(?P<version>\d+(?:\.\d+)+(?:[._+-]?[A-Za-z0-9]+)?)$"
 )
-# pip / npm / docker style: name==ver, name@ver, name:ver
+# pip / npm / docker / dpkg-query style: name==ver, name=ver, name@ver, name:ver
 _DELIM_VER_RE = re.compile(
-    r"^(?P<name>[A-Za-z0-9_.+/\-]+?)(?:==|@|:)(?:v)?(?P<version>\d+(?:\.\d+)*[A-Za-z0-9._+-]*)$"
+    r"^(?P<name>[A-Za-z0-9_.+/\-]+?)(?::(?P<pkg_arch>amd64|arm64|i386|armhf|ppc64el|s390x|all))?"
+    r"(?:==|=|@|:)(?:(?P<epoch>\d+):)?(?:v)?(?P<version>\d+(?:\.\d+)*[A-Za-z0-9._+~-]*)$"
 )
-_JAVA_OPENJDK_RE = re.compile(r"^java-[\d.]+-openjdk")
+_JAVA_OPENJDK_RE = re.compile(r"^(?:java-[\d.]+-openjdk|openjdk-[\d.]+-(?:jdk|jre))")
 _VERSIONED_PKG_RE = re.compile(r"^(postgresql|mariadb|mysql|php|python|nodejs|ruby|perl|redis|nginx)[\d.]+$")
-_SIMPLE_NAME_VER_RE = re.compile(r"^(?P<name>[A-Za-z0-9_.+/\- ]+?)\s+(?:v)?(?P<version>\d+(?:\.\d+)+[A-Za-z0-9._+-]*)$")
+_SIMPLE_NAME_VER_RE = re.compile(
+    r"^(?P<name>[A-Za-z0-9_.+/\- ]+?)(?::(?P<pkg_arch>amd64|arm64|i386|armhf|ppc64el|s390x|all))?"
+    r"\s+(?:(?P<epoch>\d+):)?(?:v)?(?P<version>\d+(?:\.\d+)*[A-Za-z0-9._+~-]*)$"
+)
+
+
+def _split_deb_version(ver_full: str) -> tuple[str, str]:
+    """Split a Debian version like '3.0.15-1~deb12u1' into (upstream_ver, debian_rev)."""
+    if "-" in ver_full:
+        upstream, rev = ver_full.rsplit("-", 1)
+        if upstream and upstream[0].isdigit():
+            return upstream, rev
+    return ver_full, ""
 
 
 @dataclass
@@ -350,8 +376,12 @@ class ParsedPackage:
 
 
 def normalize_product_name(package_name: str) -> str:
-    """Normalize an RPM or manual package name into a canonical product identifier."""
+    """Normalize an RPM, Debian dpkg, or manual package name into a canonical product identifier."""
     name = package_name.strip().lower()
+    if ":" in name:
+        head, tail = name.rsplit(":", 1)
+        if tail in KNOWN_ARCHES:
+            name = head
     if not name:
         return ""
     if name.startswith("gpg-pubkey"):
@@ -362,13 +392,13 @@ def normalize_product_name(package_name: str) -> str:
         return "docker"
     if name.startswith("containerd"):
         return "containerd"
-    if name.startswith("kernel-") or name == "kernel":
+    if name.startswith(("kernel-", "linux-image-", "linux-headers-", "linux-libc-dev")) or name == "kernel":
         return "kernel"
     if name.startswith("openssh"):
         return "openssh"
-    if name.startswith("openssl"):
+    if name.startswith(("openssl", "libssl")):
         return "openssl"
-    if name.startswith("httpd"):
+    if name.startswith(("httpd", "apache2")):
         return "httpd"
     if name.startswith("nginx"):
         return "nginx"
@@ -376,15 +406,15 @@ def normalize_product_name(package_name: str) -> str:
         return "bind"
     if name.startswith("tomcat"):
         return "tomcat"
-    if name.startswith("glibc"):
+    if name.startswith(("glibc", "libc6")):
         return "glibc"
     if name.startswith("systemd"):
         return "systemd"
     if name.startswith("samba"):
         return "samba"
-    if name.startswith("krb5"):
+    if name.startswith(("krb5", "libkrb5")):
         return "krb5"
-    if name.startswith("grub2"):
+    if name.startswith("grub2") or name.startswith("grub-"):
         return "grub2"
     if name.startswith("qemu"):
         return "qemu"
@@ -392,12 +422,22 @@ def normalize_product_name(package_name: str) -> str:
         return "libvirt"
     if name.startswith("cups"):
         return "cups"
-    if name.startswith("sqlite"):
+    if name.startswith(("sqlite", "libsqlite3")):
         return "sqlite"
-    if name.startswith("xz"):
+    if name.startswith(("xz", "liblzma")):
         return "xz"
     if name.startswith("libcurl") or name == "curl":
         return "curl"
+    if name.startswith("libexpat"):
+        return "expat"
+    if name.startswith("zlib1g"):
+        return "zlib"
+    if name.startswith("libgnutls"):
+        return "gnutls"
+    if name.startswith("libldap"):
+        return "openldap"
+    if name.startswith("libnss3"):
+        return "nss"
     if name.startswith("python3.") or name == "python3":
         return "python3"
     if name.startswith("python3-"):
@@ -464,8 +504,44 @@ def parse_rpm_line(raw_line: str) -> ParsedPackage | None:
         return None
     # Skip header lines like "Installed Packages" or dpkg headers
     lower = line.lower()
-    if lower.startswith(("installed packages", "desired=", "| status=", "+++-")):
+    if lower.startswith(("installed packages", "desired=", "| status=", "|/ err?", "||/", "+++-")):
         return None
+
+    # Debian/Ubuntu `dpkg -l` format: "ii  openssl  3.0.15-1~deb12u1  amd64  ..."
+    m_dpkg = _DPKG_LIST_RE.match(line)
+    if m_dpkg:
+        status_code = m_dpkg.group("status").lower()
+        # Only include actually installed packages (ii, hi); skip removed/residual-config (rc, un, pn)
+        if not status_code.endswith("i"):
+            return None
+        pkg_name = m_dpkg.group("name").strip()
+        ver_full = m_dpkg.group("ver_full").strip()
+        version, release = _split_deb_version(ver_full)
+        arch = (m_dpkg.group("arch") or m_dpkg.group("pkg_arch") or "").strip()
+        return ParsedPackage(
+            raw_line=line,
+            package_name=pkg_name,
+            normalized_product=normalize_product_name(pkg_name),
+            version=version,
+            release=release,
+            arch=arch,
+        )
+
+    # Debian/Ubuntu `dpkg-query -W` default tab-separated format: "linux-image-6.1.0-28-amd64\t6.1.119-1"
+    m_tsv = _DPKG_TSV_RE.match(line)
+    if m_tsv:
+        pkg_name = m_tsv.group("name").strip()
+        ver_full = m_tsv.group("ver_full").strip()
+        version, release = _split_deb_version(ver_full)
+        arch = (m_tsv.group("pkg_arch") or "").strip()
+        return ParsedPackage(
+            raw_line=line,
+            package_name=pkg_name,
+            normalized_product=normalize_product_name(pkg_name),
+            version=version,
+            release=release,
+            arch=arch,
+        )
 
     # Take first whitespace token if it looks like an RPM NEVRA string (e.g. from `rpm -qa` or `yum list`)
     first_token = line.split()[0]
@@ -494,18 +570,20 @@ def parse_rpm_line(raw_line: str) -> ParsedPackage | None:
             arch=arch,
         )
 
-    # Non-RPM pip/npm/docker formats: django==5.1.2, next@15.1.0, spring-boot:4.1.1
+    # Non-RPM pip/npm/docker/dpkg-query formats: django==5.1.2, openssl=3.0.15-1~deb12u1, next@15.1.0, spring-boot:4.1.1
     m_delim = _DELIM_VER_RE.match(line)
     if m_delim:
         pkg_name = m_delim.group("name").strip()
-        version = m_delim.group("version").strip()
+        ver_full = m_delim.group("version").strip()
+        pkg_arch = (m_delim.group("pkg_arch") or "").strip()
+        version, release = _split_deb_version(ver_full) if ("=" in line or m_delim.group("epoch")) else (ver_full, "")
         return ParsedPackage(
             raw_line=line,
             package_name=pkg_name,
             normalized_product=normalize_product_name(pkg_name),
             version=version,
-            release="",
-            arch="",
+            release=release,
+            arch=pkg_arch,
         )
 
     # Non-RPM hyphenated artifact-version format: spring-boot-4.1.1, log4j-core-2.23.1, tomcat-10.1.28
@@ -525,14 +603,16 @@ def parse_rpm_line(raw_line: str) -> ParsedPackage | None:
     m_simple = _SIMPLE_NAME_VER_RE.match(line)
     if m_simple:
         pkg_name = m_simple.group("name").strip()
-        version = m_simple.group("version").strip()
+        ver_full = m_simple.group("version").strip()
+        pkg_arch = (m_simple.group("pkg_arch") or "").strip()
+        version, release = _split_deb_version(ver_full) if ("\t" in line or m_simple.group("epoch") or pkg_arch) else (ver_full, "")
         return ParsedPackage(
             raw_line=line,
             package_name=pkg_name,
             normalized_product=normalize_product_name(pkg_name),
             version=version,
-            release="",
-            arch="",
+            release=release,
+            arch=pkg_arch,
         )
 
     # Plain product name only (e.g., "Apache", "Synology DSM", "OpenSSL")

@@ -419,3 +419,48 @@ def test_asset_export_and_import_all_roundtrip(client):
     assert set(restored.keys()) == {"gpu1", "gpu2"}
     assert restored["gpu1"]["package_count"] == 2
     assert restored["gpu2"]["package_count"] == 1
+
+
+def test_debian_dpkg_parsing_and_normalization():
+    sample = """
+Desired=Unknown/Install/Remove/Purge/Hold
+| Status=Not/Inst/Conf-files/Unpacked/halF-conf/Half-inst/trig-aWait/Trig-pend
+|/ Err?=(none)/Reinst-required (Status,Err: uppercase=bad)
+||/ Name                         Version                   Architecture Description
++++-============================-=========================-============-====================================
+ii  openssl                      3.0.15-1~deb12u1          amd64        Secure Sockets Layer toolkit
+ii  openssh-server               1:9.2p1-2+deb12u3         amd64        secure shell (SSH) server
+ii  libssl3:amd64                3.0.15-1~deb12u1          amd64        Secure Sockets Layer shared libraries
+ii  linux-image-6.1.0-28-amd64   6.1.119-1                 amd64        Linux 6.1 for 64-bit PCs
+ii  apache2                      2.4.62-1~deb12u2          amd64        Apache HTTP Server
+hi  libc6:amd64                  2.36-9+deb12u9            amd64        GNU C Library: Shared libraries
+rc  removed-pkg                  1.0.0-1                   amd64        Residual config should be skipped
+linux-image-6.12.5-amd64\t6.12.5-1
+nginx=1.22.1-9+deb12u1
+Django==5.1.2
+"""
+    pkgs = parse_rpm_list(sample)
+    by_name = {p.package_name: p for p in pkgs}
+
+    assert "removed-pkg" not in by_name
+    assert by_name["openssl"].normalized_product == "openssl"
+    assert by_name["openssl"].version == "3.0.15"
+    assert by_name["openssl"].release == "1~deb12u1"
+    assert by_name["openssl"].arch == "amd64"
+
+    assert by_name["openssh-server"].normalized_product == "openssh"
+    assert by_name["openssh-server"].version == "9.2p1"
+    assert by_name["openssh-server"].release == "2+deb12u3"
+
+    assert by_name["libssl3"].normalized_product == "openssl"
+    assert by_name["linux-image-6.1.0-28-amd64"].normalized_product == "kernel"
+    assert by_name["linux-image-6.1.0-28-amd64"].version == "6.1.119"
+    assert by_name["linux-image-6.12.5-amd64"].normalized_product == "kernel"
+    assert by_name["linux-image-6.12.5-amd64"].version == "6.12.5"
+
+    assert by_name["apache2"].normalized_product == "httpd"
+    assert by_name["libc6"].normalized_product == "glibc"
+    assert by_name["nginx"].normalized_product == "nginx"
+    assert by_name["nginx"].version == "1.22.1"
+    assert by_name["Django"].normalized_product == "django"
+    assert by_name["Django"].version == "5.1.2"
