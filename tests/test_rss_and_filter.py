@@ -135,7 +135,7 @@ async def test_rss_auto_cve_enrich_matches_assets_and_dispatches_bot(client, mon
 
     sent_messages: list[str] = []
 
-    async def fake_send_synology(url: str, text: str, verify_ssl: bool = False):
+    async def fake_send_synology(url: str, text: str, verify_ssl: bool = False, **kwargs):
         sent_messages.append(text)
 
     monkeypatch.setattr("app.services.cve_service.fetch_external_cve", fake_fetch_cve)

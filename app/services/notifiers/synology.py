@@ -12,12 +12,13 @@ from weakref import WeakKeyDictionary
 import httpx
 
 from app.services.asset_matcher import format_asset_impact_report, format_asset_impact_summary
+from app.services.delivery_policy import build_retry_schedule, parse_retry_after_header
 
 logger = logging.getLogger(__name__)
 
 # Synology Chat enforces a ~1 req/sec rate limit (code 411: "create post too fast") per host.
-SYNOLOGY_MIN_INTERVAL_SEC = 1.6
-SYNOLOGY_RETRY_DELAYS = (2.0, 4.0, 6.0)
+SYNOLOGY_MIN_INTERVAL_SEC = 2.5
+SYNOLOGY_RETRY_DELAYS = (3.0, 6.0, 9.0)
 
 _LOOP_HOST_LOCKS: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, asyncio.Lock]] = WeakKeyDictionary()
 _HOST_LAST_SENT: dict[str, float] = {}
@@ -134,41 +135,87 @@ def build_synology_cve_text(cve_data: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-async def send_synology_webhook(webhook_url: str, text: str, verify_ssl: bool = False) -> None:
+async def send_synology_webhook(
+    webhook_url: str,
+    text: str,
+    verify_ssl: bool = False,
+    *,
+    send_interval_sec: float | None = None,
+    retry_delay_sec: float | None = None,
+    max_retries: int | None = None,
+) -> None:
     """Send a message to Synology Chat Incoming Webhook as form-urlencoded `payload=<JSON>`.
 
     Serializes requests per Synology host with a minimum interval and retries automatically
-    on Synology Chat rate-limit error `code: 411 ("create post too fast")`.
+    on Synology Chat rate-limit error `code: 411 ("create post too fast")`, HTTP 429/5xx,
+    or transient network errors according to the resolved channel delivery policy.
     """
     url = (webhook_url or "").strip()
     if not url:
         raise ValueError("Synology Chat Incoming Webhook URL을 입력해야 합니다.")
+
+    min_interval = SYNOLOGY_MIN_INTERVAL_SEC if send_interval_sec is None else max(0.0, float(send_interval_sec))
+    if retry_delay_sec is None and max_retries is None:
+        retry_delays = SYNOLOGY_RETRY_DELAYS
+    else:
+        retries = len(SYNOLOGY_RETRY_DELAYS) if max_retries is None else max(0, int(max_retries))
+        base_delay = (
+            (SYNOLOGY_RETRY_DELAYS[0] if SYNOLOGY_RETRY_DELAYS else 3.0)
+            if retry_delay_sec is None
+            else float(retry_delay_sec)
+        )
+        retry_delays = build_retry_schedule(base_delay, retries)
 
     payload_json = json.dumps({"text": text[:4000]}, ensure_ascii=False)
     host_key = _get_host_key(url)
     lock = _get_host_lock(host_key)
 
     async with lock:
-        max_attempts = 1 + len(SYNOLOGY_RETRY_DELAYS)
+        max_attempts = 1 + len(retry_delays)
         async with httpx.AsyncClient(timeout=15.0, verify=verify_ssl) as client:
             for attempt in range(max_attempts):
-                if SYNOLOGY_MIN_INTERVAL_SEC > 0:
+                if min_interval > 0:
                     last_sent = _HOST_LAST_SENT.get(host_key)
                     if last_sent is not None:
-                        wait_sec = SYNOLOGY_MIN_INTERVAL_SEC - (time.monotonic() - last_sent)
+                        wait_sec = min_interval - (time.monotonic() - last_sent)
                         if wait_sec > 0:
                             await asyncio.sleep(wait_sec)
 
-                resp = await client.post(
-                    url,
-                    data={"payload": payload_json},
-                    headers={"Content-Type": "application/x-www-form-urlencoded"},
-                )
+                try:
+                    resp = await client.post(
+                        url,
+                        data={"payload": payload_json},
+                        headers={"Content-Type": "application/x-www-form-urlencoded"},
+                    )
+                except httpx.RequestError as exc:
+                    _HOST_LAST_SENT[host_key] = time.monotonic()
+                    if attempt < len(retry_delays):
+                        delay = retry_delays[attempt]
+                        logger.warning(
+                            "Synology Chat network error (%s) for %s; retrying (%d/%d) in %.1fs",
+                            exc,
+                            host_key,
+                            attempt + 1,
+                            len(retry_delays),
+                            delay,
+                        )
+                        await asyncio.sleep(delay)
+                        continue
+                    raise RuntimeError(f"Synology Chat 연결 오류: {exc}") from exc
+
                 _HOST_LAST_SENT[host_key] = time.monotonic()
 
-                if resp.status_code == 429 and attempt < len(SYNOLOGY_RETRY_DELAYS):
-                    delay = SYNOLOGY_RETRY_DELAYS[attempt]
-                    logger.warning("Synology Chat HTTP 429 for %s; retrying in %.1fs", host_key, delay)
+                if (resp.status_code == 429 or 500 <= resp.status_code < 600) and attempt < len(retry_delays):
+                    retry_after = parse_retry_after_header(resp.headers.get("Retry-After"))
+                    delay = max(retry_delays[attempt], retry_after or 0.0)
+                    logger.warning(
+                        "Synology Chat HTTP %d for %s; retrying (%d/%d) in %.1fs",
+                        resp.status_code,
+                        host_key,
+                        attempt + 1,
+                        len(retry_delays),
+                        delay,
+                    )
                     await asyncio.sleep(delay)
                     continue
 
@@ -182,14 +229,14 @@ async def send_synology_webhook(webhook_url: str, text: str, verify_ssl: bool = 
 
                 if isinstance(body, dict) and body.get("success") is False:
                     err = body.get("error")
-                    if _is_synology_rate_limit_error(err) and attempt < len(SYNOLOGY_RETRY_DELAYS):
-                        delay = SYNOLOGY_RETRY_DELAYS[attempt]
+                    if _is_synology_rate_limit_error(err) and attempt < len(retry_delays):
+                        delay = retry_delays[attempt]
                         logger.warning(
                             "Synology Chat rate limit (%s) for %s; retrying (%d/%d) in %.1fs",
                             err,
                             host_key,
                             attempt + 1,
-                            len(SYNOLOGY_RETRY_DELAYS),
+                            len(retry_delays),
                             delay,
                         )
                         await asyncio.sleep(delay)

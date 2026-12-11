@@ -4,6 +4,7 @@ import logging
 from typing import Any
 
 from app.database import db, utc_now_iso
+from app.services.delivery_policy import resolve_channel_delivery_policy
 from app.services.filter_service import should_notify_channel
 from app.services.notifiers.discord_bot import (
     build_discord_article_payload,
@@ -82,17 +83,38 @@ async def send_article_to_channel(article: dict[str, Any], channel: dict[str, An
     platform = channel["platform"]
     cfg = channel["config"]
     title = article.get("title", "")
+    policy = resolve_channel_delivery_policy(channel)
     try:
         if platform == "telegram":
             html_msg = build_telegram_article_html(article)
-            await send_telegram_message(cfg.get("bot_token", ""), cfg.get("chat_id", ""), html_msg)
+            await send_telegram_message(
+                cfg.get("bot_token", ""),
+                cfg.get("chat_id", ""),
+                html_msg,
+                send_interval_sec=policy["send_interval_sec"],
+                retry_delay_sec=policy["retry_delay_sec"],
+                max_retries=policy["max_retries"],
+            )
         elif platform == "discord":
             payload = build_discord_article_payload(article)
-            await send_discord_webhook(cfg.get("webhook_url", ""), payload)
+            await send_discord_webhook(
+                cfg.get("webhook_url", ""),
+                payload,
+                send_interval_sec=policy["send_interval_sec"],
+                retry_delay_sec=policy["retry_delay_sec"],
+                max_retries=policy["max_retries"],
+            )
         elif platform == "synology":
             text = build_synology_article_text(article)
             verify_ssl = bool(cfg.get("verify_ssl", False))
-            await send_synology_webhook(cfg.get("webhook_url", ""), text, verify_ssl=verify_ssl)
+            await send_synology_webhook(
+                cfg.get("webhook_url", ""),
+                text,
+                verify_ssl=verify_ssl,
+                send_interval_sec=policy["send_interval_sec"],
+                retry_delay_sec=policy["retry_delay_sec"],
+                max_retries=policy["max_retries"],
+            )
         else:
             raise ValueError(f"지원하지 않는 플랫폼입니다: {platform}")
 
@@ -154,16 +176,33 @@ async def dispatch_cve_report(cve_data: dict[str, Any], channel_ids: list[int] |
     for ch in channels:
         platform = ch["platform"]
         cfg = ch["config"]
+        policy = resolve_channel_delivery_policy(ch)
         try:
             if platform == "telegram":
-                await send_telegram_message(cfg.get("bot_token", ""), cfg.get("chat_id", ""), build_telegram_cve_html(cve_data))
+                await send_telegram_message(
+                    cfg.get("bot_token", ""),
+                    cfg.get("chat_id", ""),
+                    build_telegram_cve_html(cve_data),
+                    send_interval_sec=policy["send_interval_sec"],
+                    retry_delay_sec=policy["retry_delay_sec"],
+                    max_retries=policy["max_retries"],
+                )
             elif platform == "discord":
-                await send_discord_webhook(cfg.get("webhook_url", ""), build_discord_cve_payload(cve_data))
+                await send_discord_webhook(
+                    cfg.get("webhook_url", ""),
+                    build_discord_cve_payload(cve_data),
+                    send_interval_sec=policy["send_interval_sec"],
+                    retry_delay_sec=policy["retry_delay_sec"],
+                    max_retries=policy["max_retries"],
+                )
             elif platform == "synology":
                 await send_synology_webhook(
                     cfg.get("webhook_url", ""),
                     build_synology_cve_text(cve_data),
                     verify_ssl=bool(cfg.get("verify_ssl", False)),
+                    send_interval_sec=policy["send_interval_sec"],
+                    retry_delay_sec=policy["retry_delay_sec"],
+                    max_retries=policy["max_retries"],
                 )
             else:
                 raise ValueError(f"지원하지 않는 플랫폼: {platform}")

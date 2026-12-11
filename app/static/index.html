@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>VulnWatch — 보호나라 · KISA 보안 취약점 알림 봇 & 대시보드</title>
-  <link rel="stylesheet" href="/static/css/styles.css?v=20261211b" />
+  <link rel="stylesheet" href="/static/css/styles.css?v=20261211c" />
 </head>
 <body>
   <!-- Auth Overlay (Setup / Login) -->
@@ -349,6 +349,68 @@
 
         <!-- TAB 7: SETTINGS -->
         <section id="tab-settings" class="tab-panel">
+          <div class="card form-stack">
+            <div class="card-header-row" style="margin-bottom:4px">
+              <div>
+                <h3>⏳ 채널별 발송 간격 · 재발송 지연시간 설정</h3>
+                <p class="muted small">Synology Chat <code>code: 411 (create post too fast)</code> 등 연속 발송 속도 제한 오류를 방지하기 위해 플랫폼별 기본 지연시간과 개별 채널별 재정의(오버라이드)를 설정합니다. 실패 시 자동 재시도 지연은 회차에 비례해 증가합니다(예: 3초 → 6초 → 9초).</p>
+              </div>
+            </div>
+
+            <form id="platform-delivery-form" class="form-stack">
+              <div class="delivery-section-head">
+                <strong>플랫폼별 기본 지연시간</strong>
+                <span class="muted small">개별 설정이 없는 채널에 공통 적용됩니다.</span>
+              </div>
+              <div class="table-wrap">
+                <table class="delivery-table">
+                  <thead>
+                    <tr>
+                      <th>플랫폼</th>
+                      <th>발송 간격 (초, 0~120)</th>
+                      <th>재발송 지연 (초, 0.5~300)</th>
+                      <th>최대 재시도 (회, 0~10)</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <td><strong>💬 Synology Chat</strong></td>
+                      <td><input id="deliv-def-synology-interval" class="delivery-num-input" type="number" min="0" max="120" step="0.1" value="2.5" required /></td>
+                      <td><input id="deliv-def-synology-retry" class="delivery-num-input" type="number" min="0.5" max="300" step="0.5" value="3.0" required /></td>
+                      <td><input id="deliv-def-synology-max" class="delivery-num-input" type="number" min="0" max="10" step="1" value="3" required /></td>
+                    </tr>
+                    <tr>
+                      <td><strong>✈️ Telegram</strong></td>
+                      <td><input id="deliv-def-telegram-interval" class="delivery-num-input" type="number" min="0" max="120" step="0.1" value="0.5" required /></td>
+                      <td><input id="deliv-def-telegram-retry" class="delivery-num-input" type="number" min="0.5" max="300" step="0.5" value="2.0" required /></td>
+                      <td><input id="deliv-def-telegram-max" class="delivery-num-input" type="number" min="0" max="10" step="1" value="2" required /></td>
+                    </tr>
+                    <tr>
+                      <td><strong>🎮 Discord</strong></td>
+                      <td><input id="deliv-def-discord-interval" class="delivery-num-input" type="number" min="0" max="120" step="0.1" value="1.0" required /></td>
+                      <td><input id="deliv-def-discord-retry" class="delivery-num-input" type="number" min="0.5" max="300" step="0.5" value="2.0" required /></td>
+                      <td><input id="deliv-def-discord-max" class="delivery-num-input" type="number" min="0" max="10" step="1" value="2" required /></td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <div class="inline-actions" style="justify-content:space-between">
+                <span class="muted small">💡 Synology Chat에서 <code>411 create post too fast</code>가 반복되면 발송 간격 3~5초, 재발송 지연 4~10초를 권장합니다.</span>
+                <button type="submit" class="btn btn-primary btn-sm">플랫폼 기본값 저장</button>
+              </div>
+            </form>
+
+            <hr class="divider" />
+
+            <div class="form-stack">
+              <div class="delivery-section-head">
+                <strong>등록된 채널별 개별 재정의 (오버라이드)</strong>
+                <span class="muted small">입력란을 비워 두면 해당 플랫폼의 기본값을 그대로 사용합니다.</span>
+              </div>
+              <div id="admin-channel-delivery-wrap" class="table-wrap"></div>
+            </div>
+          </div>
+
           <div class="split-grid">
             <form id="general-settings-form" class="card form-stack">
               <h3>⏱️ 수집 스케줄 · 키워드 · API 설정</h3>
@@ -637,6 +699,25 @@
           </label>
         </div>
 
+        <hr class="divider" />
+        <div class="field">
+          <span>⏳ 발송 간격 · 재발송 지연 개별 설정 (선택 — 비워두면 관리자 메뉴의 플랫폼 기본값 사용)</span>
+          <div class="form-row-3">
+            <label class="field">
+              <span class="small muted">발송 간격 (초)</span>
+              <input id="ch-send-interval" type="number" min="0" max="120" step="0.1" placeholder="기본값 사용" />
+            </label>
+            <label class="field">
+              <span class="small muted">재발송 지연 (초)</span>
+              <input id="ch-retry-delay" type="number" min="0.5" max="300" step="0.5" placeholder="기본값 사용" />
+            </label>
+            <label class="field">
+              <span class="small muted">최대 재시도 (회)</span>
+              <input id="ch-max-retries" type="number" min="0" max="10" step="1" placeholder="기본값 사용" />
+            </label>
+          </div>
+        </div>
+
         <div class="inline-actions">
           <label class="checkbox-inline">
             <input id="ch-enabled" type="checkbox" checked />
@@ -786,6 +867,6 @@ nginx:1.27.3</pre>
   </div>
 
   <div id="toast-container" class="toast-container"></div>
-  <script src="/static/js/app.js?v=20261211b"></script>
+  <script src="/static/js/app.js?v=20261211c"></script>
 </body>
 </html>

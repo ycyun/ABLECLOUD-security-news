@@ -7,6 +7,11 @@ const state = {
   cveItems: [],
   feeds: [],
   channels: [],
+  deliveryDefaults: {
+    synology: { send_interval_sec: 2.5, retry_delay_sec: 3.0, max_retries: 3 },
+    telegram: { send_interval_sec: 0.5, retry_delay_sec: 2.0, max_retries: 2 },
+    discord: { send_interval_sec: 1.0, retry_delay_sec: 2.0, max_retries: 2 },
+  },
   assetProfiles: [],
   selectedAssetProfile: null,
   currentCve: null,
@@ -364,7 +369,15 @@ function switchTab(tabName, { updateUrl = true } = {}) {
 }
 
 async function refreshAllCoreData() {
-  await Promise.allSettled([loadStats(), loadAssetProfiles(), loadFeeds(), loadChannels()]);
+  await Promise.allSettled([
+    loadStats(),
+    loadAssetProfiles(),
+    loadFeeds(),
+    loadChannels(),
+    api("/api/settings").then((s) => {
+      if (s?.channel_delivery_defaults) state.deliveryDefaults = s.channel_delivery_defaults;
+    }),
+  ]);
 }
 
 // ---------- Dashboard Stats & Articles ----------
@@ -1141,7 +1154,10 @@ async function loadChannels() {
     grid.innerHTML = `<div class="empty-state" style="grid-column:1/-1">등록된 봇 알림 채널이 없습니다. <strong>+ 알림 채널 추가</strong> 버튼을 눌러 Telegram, Discord, Synology Chat 채널을 설정하세요.</div>`;
     return;
   }
-  grid.innerHTML = channels.map((c) => `
+  grid.innerHTML = channels.map((c) => {
+    const eff = c.effective_delivery_policy || state.deliveryDefaults[c.platform] || {};
+    const delaySummary = `간격 ${eff.send_interval_sec ?? "-"}초 · 재발송 ${eff.retry_delay_sec ?? "-"}초×${eff.max_retries ?? 0}회`;
+    return `
     <div class="channel-card">
       <div class="card-header-row" style="margin:0">
         <div>
@@ -1156,6 +1172,7 @@ async function loadChannels() {
         ${c.platform === "synology" ? `Webhook: <code>${esc(c.config.webhook_url || "미설정")}</code> · SSL검증: ${c.config.verify_ssl ? "ON" : "OFF"}` : ""}
       </div>
       <div class="chips-row">
+        <span class="badge ${eff.uses_override ? "badge-accent" : "badge-muted"}">⏳ ${esc(delaySummary)}${eff.uses_override ? " (개별)" : ""}</span>
         ${c.notify_urgent_only ? `<span class="badge badge-urgent">긴급만</span>` : ""}
         ${c.notify_asset_only ? `<span class="badge badge-asset">내 자산 영향만</span>` : ""}
         ${(c.asset_tags || []).map((t) => `<span class="badge badge-asset">🎯 ${esc(t)}</span>`).join("")}
@@ -1168,7 +1185,11 @@ async function loadChannels() {
         <button class="btn btn-danger-ghost btn-sm btn-del-ch" data-id="${c.id}">삭제</button>
       </div>
     </div>
-  `).join("");
+  `;
+  }).join("");
+  if (state.tab === "settings") {
+    renderAdminChannelDeliveryTable();
+  }
 
   grid.querySelectorAll(".btn-test-ch").forEach((b) => {
     b.addEventListener("click", async () => {
@@ -1207,9 +1228,20 @@ async function loadChannels() {
   });
 }
 
+function updateChannelModalDelayPlaceholders(platform) {
+  const def = state.deliveryDefaults[platform] || { send_interval_sec: 1.0, retry_delay_sec: 2.0, max_retries: 2 };
+  const intEl = document.getElementById("ch-send-interval");
+  const retEl = document.getElementById("ch-retry-delay");
+  const maxEl = document.getElementById("ch-max-retries");
+  if (intEl) intEl.placeholder = `기본 ${def.send_interval_sec}초`;
+  if (retEl) retEl.placeholder = `기본 ${def.retry_delay_sec}초`;
+  if (maxEl) maxEl.placeholder = `기본 ${def.max_retries}회`;
+}
+
 function togglePlatformFields(platform) {
   document.querySelectorAll(".platform-fields").forEach((el) => el.classList.add("hidden"));
   document.getElementById(`ch-fields-${platform}`)?.classList.remove("hidden");
+  updateChannelModalDelayPlaceholders(platform);
 }
 
 function openChannelModal(ch = null) {
@@ -1235,6 +1267,11 @@ function openChannelModal(ch = null) {
   document.getElementById("ch-syno-webhook").value = ch?.platform === "synology" ? (cfg.webhook_url || "") : "";
   document.getElementById("ch-syno-outtoken").value = ch?.platform === "synology" ? (cfg.outgoing_token || "") : "";
   document.getElementById("ch-syno-verifyssl").checked = ch?.platform === "synology" ? Boolean(cfg.verify_ssl) : false;
+
+  const dp = ch?.delivery_policy || {};
+  document.getElementById("ch-send-interval").value = dp.send_interval_sec ?? "";
+  document.getElementById("ch-retry-delay").value = dp.retry_delay_sec ?? "";
+  document.getElementById("ch-max-retries").value = dp.max_retries ?? "";
 
   // Populate asset tags & feeds pickers
   const selTags = new Set(ch?.asset_tags || []);
@@ -1299,8 +1336,152 @@ async function loadLogs() {
 }
 
 // ---------- Settings ----------
+function parseOptionalNumber(raw, isInt = false) {
+  const s = String(raw ?? "").trim();
+  if (!s) return null;
+  const n = isInt ? parseInt(s, 10) : parseFloat(s);
+  return Number.isFinite(n) ? n : null;
+}
+
+function populatePlatformDeliveryInputs(defaultsMap) {
+  const defs = defaultsMap || state.deliveryDefaults;
+  for (const plat of ["synology", "telegram", "discord"]) {
+    const p = defs[plat];
+    if (!p) continue;
+    const iEl = document.getElementById(`deliv-def-${plat}-interval`);
+    const rEl = document.getElementById(`deliv-def-${plat}-retry`);
+    const mEl = document.getElementById(`deliv-def-${plat}-max`);
+    if (iEl) iEl.value = p.send_interval_sec;
+    if (rEl) rEl.value = p.retry_delay_sec;
+    if (mEl) mEl.value = p.max_retries;
+  }
+}
+
+function renderAdminChannelDeliveryTable() {
+  const wrap = document.getElementById("admin-channel-delivery-wrap");
+  if (!wrap) return;
+  const channels = state.channels || [];
+  if (!channels.length) {
+    wrap.innerHTML = `<div class="empty-state" style="padding:20px 14px">등록된 알림 채널이 없습니다. <strong>🤖 봇 채널 설정</strong> 탭에서 채널을 먼저 추가해 주세요.</div>`;
+    return;
+  }
+  wrap.innerHTML = `
+    <table class="delivery-table">
+      <thead>
+        <tr>
+          <th>채널</th>
+          <th>적용 상태</th>
+          <th>발송 간격 (초)</th>
+          <th>재발송 지연 (초)</th>
+          <th>최대 재시도 (회)</th>
+          <th>작업</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${channels.map((c) => {
+          const def = state.deliveryDefaults[c.platform] || { send_interval_sec: 1.0, retry_delay_sec: 2.0, max_retries: 2 };
+          const ov = c.delivery_policy || {};
+          const eff = c.effective_delivery_policy || { ...def, uses_override: false };
+          return `
+            <tr data-channel-id="${c.id}">
+              <td>
+                <div>
+                  <span class="badge badge-source">${PLATFORM_LABELS[c.platform] || esc(c.platform)}</span>
+                  <strong style="margin-left:6px">${esc(c.name)}</strong>
+                </div>
+                <div class="muted small" style="margin-top:3px">현재 적용: 간격 ${eff.send_interval_sec}초 · 재발송 ${eff.retry_delay_sec}초 × ${eff.max_retries}회</div>
+              </td>
+              <td>
+                <span class="badge ${eff.uses_override ? "badge-accent" : "badge-muted"}">${eff.uses_override ? "개별 설정" : "플랫폼 기본값"}</span>
+              </td>
+              <td>
+                <input
+                  type="number"
+                  class="delivery-num-input ch-deliv-interval"
+                  min="0" max="120" step="0.1"
+                  placeholder="기본 ${def.send_interval_sec}"
+                  value="${ov.send_interval_sec ?? ""}"
+                />
+              </td>
+              <td>
+                <input
+                  type="number"
+                  class="delivery-num-input ch-deliv-retry"
+                  min="0.5" max="300" step="0.5"
+                  placeholder="기본 ${def.retry_delay_sec}"
+                  value="${ov.retry_delay_sec ?? ""}"
+                />
+              </td>
+              <td>
+                <input
+                  type="number"
+                  class="delivery-num-input ch-deliv-max"
+                  min="0" max="10" step="1"
+                  placeholder="기본 ${def.max_retries}"
+                  value="${ov.max_retries ?? ""}"
+                />
+              </td>
+              <td>
+                <div class="inline-actions">
+                  <button type="button" class="btn btn-primary btn-sm btn-save-ch-deliv" data-id="${c.id}">저장</button>
+                  <button type="button" class="btn btn-ghost btn-sm btn-reset-ch-deliv" data-id="${c.id}" ${eff.uses_override ? "" : "disabled"}>기본값</button>
+                </div>
+              </td>
+            </tr>
+          `;
+        }).join("")}
+      </tbody>
+    </table>
+  `;
+
+  wrap.querySelectorAll(".btn-save-ch-deliv").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const chId = Number(btn.dataset.id);
+      const row = wrap.querySelector(`tr[data-channel-id="${chId}"]`);
+      if (!row) return;
+      const payload = {
+        send_interval_sec: parseOptionalNumber(row.querySelector(".ch-deliv-interval")?.value, false),
+        retry_delay_sec: parseOptionalNumber(row.querySelector(".ch-deliv-retry")?.value, false),
+        max_retries: parseOptionalNumber(row.querySelector(".ch-deliv-max")?.value, true),
+      };
+      btn.disabled = true;
+      try {
+        await api(`/api/channels/${chId}/delivery-policy`, {
+          method: "PATCH",
+          body: JSON.stringify(payload),
+        });
+        showToast("채널별 발송 지연 설정이 저장되었습니다.", "ok");
+        await loadChannels();
+      } catch (err) {
+        showToast(err.message, "error");
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  });
+
+  wrap.querySelectorAll(".btn-reset-ch-deliv").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const chId = Number(btn.dataset.id);
+      btn.disabled = true;
+      try {
+        await api(`/api/channels/${chId}/delivery-policy`, {
+          method: "PATCH",
+          body: JSON.stringify({ send_interval_sec: null, retry_delay_sec: null, max_retries: null }),
+        });
+        showToast("플랫폼 기본값으로 복원되었습니다.", "ok");
+        await loadChannels();
+      } catch (err) {
+        showToast(err.message, "error");
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  });
+}
+
 async function loadSettings() {
-  const s = await api("/api/settings");
+  const [s] = await Promise.all([api("/api/settings"), loadChannels()]);
   document.getElementById("set-poll-interval").value = s.poll_interval_minutes;
   document.getElementById("set-urgent-keywords").value = s.urgent_keywords;
   document.getElementById("set-nvd-key").value = s.nvd_api_key || "";
@@ -1313,6 +1494,11 @@ async function loadSettings() {
   document.getElementById("set-ollama-auto-mode").value = s.ollama_auto_mode;
   document.getElementById("set-ollama-prompt").value = s.ollama_prompt;
   document.getElementById("set-auth-enabled").checked = s.auth_enabled;
+  if (s.channel_delivery_defaults) {
+    state.deliveryDefaults = s.channel_delivery_defaults;
+    populatePlatformDeliveryInputs(s.channel_delivery_defaults);
+  }
+  renderAdminChannelDeliveryTable();
 }
 
 function jumpToAssetCves(tag) {
@@ -1629,6 +1815,9 @@ function bindEvents() {
         verify_ssl: document.getElementById("ch-syno-verifyssl").checked,
       };
     }
+    config.send_interval_sec = parseOptionalNumber(document.getElementById("ch-send-interval").value, false);
+    config.retry_delay_sec = parseOptionalNumber(document.getElementById("ch-retry-delay").value, false);
+    config.max_retries = parseOptionalNumber(document.getElementById("ch-max-retries").value, true);
     const feed_ids = Array.from(document.querySelectorAll('input[name="ch-feed-id"]:checked')).map((el) => Number(el.value));
     const asset_tags = Array.from(document.querySelectorAll('input[name="ch-asset-tag"]:checked')).map((el) => el.value);
 
@@ -1695,6 +1884,32 @@ function bindEvents() {
   });
 
   // Settings
+  on("platform-delivery-form", "submit", async (e) => {
+    e.preventDefault();
+    const payload = {};
+    for (const plat of ["synology", "telegram", "discord"]) {
+      payload[plat] = {
+        send_interval_sec: Number(document.getElementById(`deliv-def-${plat}-interval`).value),
+        retry_delay_sec: Number(document.getElementById(`deliv-def-${plat}-retry`).value),
+        max_retries: Number(document.getElementById(`deliv-def-${plat}-max`).value),
+      };
+    }
+    try {
+      const updated = await api("/api/settings", {
+        method: "PUT",
+        body: JSON.stringify({ channel_delivery_defaults: payload }),
+      });
+      if (updated.channel_delivery_defaults) {
+        state.deliveryDefaults = updated.channel_delivery_defaults;
+        populatePlatformDeliveryInputs(updated.channel_delivery_defaults);
+      }
+      await loadChannels();
+      renderAdminChannelDeliveryTable();
+      showToast("플랫폼별 발송 지연 기본값이 저장되었습니다.", "ok");
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  });
   on("general-settings-form", "submit", async (e) => {
     e.preventDefault();
     try {

@@ -694,10 +694,36 @@ tr:hover td { background: rgba(148, 163, 184, 0.04); }
   border-radius: var(--radius);
 }
 
+.form-row-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.delivery-section-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.delivery-table th,
+.delivery-table td {
+  vertical-align: middle;
+}
+
+.delivery-num-input {
+  width: 112px;
+  max-width: 100%;
+  padding: 6px 9px;
+}
+
 @media (max-width: 900px) {
   .app-shell { flex-direction: column; }
   .sidebar { width: 100%; height: auto; position: static; }
   .nav-menu { flex-direction: row; flex-wrap: wrap; }
   .nav-item { width: auto; }
   .split-grid { grid-template-columns: 1fr; }
+  .form-row-3 { grid-template-columns: 1fr; }
 }
