@@ -132,6 +132,22 @@ function renderImpactGroupsHtml(groups) {
   }).join("");
 }
 
+async function copyTextToClipboard(text) {
+  if (navigator.clipboard && window.isSecureContext) {
+    await navigator.clipboard.writeText(text);
+    return;
+  }
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.setAttribute("readonly", "");
+  ta.style.position = "fixed";
+  ta.style.opacity = "0";
+  document.body.appendChild(ta);
+  ta.select();
+  document.execCommand("copy");
+  ta.remove();
+}
+
 function showToast(message, type = "info") {
   const container = document.getElementById("toast-container");
   const el = document.createElement("div");
@@ -1765,11 +1781,42 @@ function bindEvents() {
     }
   });
 
+  on("open-asset-help-btn", "click", () => {
+    document.getElementById("asset-help-modal")?.classList.remove("hidden");
+  });
+
+  document.querySelectorAll("[data-copy-cmd]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const cmd = btn.getAttribute("data-copy-cmd") || "";
+      if (!cmd) return;
+      try {
+        await copyTextToClipboard(cmd);
+        showToast(`명령어를 복사했습니다: ${cmd}`, "ok");
+      } catch {
+        showToast("복사에 실패했습니다. 명령어를 직접 선택해 복사해 주세요.", "error");
+      }
+    });
+  });
+
   // Modal close buttons
   document.querySelectorAll("[data-close]").forEach((btn) => {
     btn.addEventListener("click", () => {
       document.getElementById(btn.dataset.close)?.classList.add("hidden");
     });
+  });
+
+  // Close modal on backdrop click or Escape key
+  document.querySelectorAll(".modal").forEach((modalEl) => {
+    modalEl.addEventListener("click", (e) => {
+      if (e.target === modalEl) {
+        modalEl.classList.add("hidden");
+      }
+    });
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      document.querySelectorAll(".modal:not(.hidden)").forEach((m) => m.classList.add("hidden"));
+    }
   });
 
   // Browser back/forward deep-link support

@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>VulnWatch — 보호나라 · KISA 보안 취약점 알림 봇 & 대시보드</title>
-  <link rel="stylesheet" href="/static/css/styles.css?v=20261211a" />
+  <link rel="stylesheet" href="/static/css/styles.css?v=20261211b" />
 </head>
 <body>
   <!-- Auth Overlay (Setup / Login) -->
@@ -208,8 +208,17 @@
             <div class="card">
               <div class="card-header-row">
                 <div>
-                  <h3>🎯 자산 태그 등록 (<code>rpm -qa</code>)</h3>
-                  <p class="muted small">서버/VM 릴리즈 태그(예: <code>v4.0.1-ccvm</code>, <code>v4.0.2-scvm</code>)별로 <code>rpm -qa</code> 결과를 붙여넣거나 파일로 업로드하세요.</p>
+                  <div class="title-with-help">
+                    <h3>🎯 자산 태그 등록</h3>
+                    <button
+                      type="button"
+                      id="open-asset-help-btn"
+                      class="help-circle-btn"
+                      aria-label="자산 패키지 목록 추출 가이드 보기"
+                      title="RPM · Debian dpkg · pip 등 목록 추출 가이드"
+                    >?</button>
+                  </div>
+                  <p class="muted small">서버/VM 릴리즈 태그(예: <code>v4.0.1-ccvm</code>, <code>v4.0.2-scvm</code>)별로 <code>rpm -qa</code>, Debian <code>dpkg</code>, <code>pip</code> 등 패키지·기술스택 목록을 붙여넣거나 파일로 업로드하세요.</p>
                 </div>
               </div>
               <form id="asset-create-form" class="form-stack">
@@ -224,7 +233,7 @@
                   </label>
                 </div>
                 <div class="field">
-                  <label for="asset-rpm-text"><code>rpm -qa</code> 또는 비-RPM 기술스택 목록 붙여넣기 (파일 업로드 가능)</label>
+                  <label for="asset-rpm-text"><code>rpm -qa</code> · <code>dpkg</code> · 기타 기술스택 목록 붙여넣기 (파일 업로드 가능)</label>
                   <div class="file-upload-row">
                     <input id="asset-rpm-file" type="file" accept=".txt,.log,.list" />
                     <button type="button" id="preview-rpm-btn" class="btn btn-secondary btn-sm">파싱 미리보기</button>
@@ -704,7 +713,79 @@
     </div>
   </div>
 
+  <!-- Modal: Asset Package Extraction Guide -->
+  <div id="asset-help-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="asset-help-modal-title">
+    <div class="modal-card modal-lg">
+      <div class="modal-header">
+        <h3 id="asset-help-modal-title">📖 자산 패키지 · 기술스택 목록 추출 가이드</h3>
+        <button type="button" class="modal-close" data-close="asset-help-modal" aria-label="닫기">&times;</button>
+      </div>
+      <div class="help-guide-sections">
+        <div class="help-section">
+          <h4>🎩 RedHat / Rocky / CentOS / AlmaLinux (<code>rpm</code>)</h4>
+          <p class="muted small">설치된 전체 RPM 패키지 목록을 추출해 그대로 붙여넣거나 <code>.txt</code> 파일로 업로드하세요.</p>
+          <div class="help-cmd-row">
+            <code>rpm -qa &gt; packages.txt</code>
+            <button type="button" class="btn btn-secondary btn-sm" data-copy-cmd="rpm -qa > packages.txt">복사</button>
+          </div>
+          <div class="help-cmd-row">
+            <code>rpm -qa | sort &gt; packages.txt</code>
+            <button type="button" class="btn btn-secondary btn-sm" data-copy-cmd="rpm -qa | sort > packages.txt">복사</button>
+          </div>
+          <p class="muted small">예시: <code>openssl-3.0.7-27.el9_4.x86_64</code>, <code>kernel-5.14.0-611.47.1.el9_7.x86_64</code></p>
+        </div>
+
+        <div class="help-section">
+          <h4>🌀 Debian / Ubuntu (<code>dpkg</code>)</h4>
+          <p class="muted small"><code>dpkg-query</code>(권장) 또는 기본 <code>dpkg -l</code> 출력을 그대로 붙여넣을 수 있습니다.</p>
+          <div class="help-cmd-row">
+            <code>dpkg-query -W -f='${Package}=${Version}\n' &gt; packages.txt</code>
+            <button type="button" class="btn btn-secondary btn-sm" data-copy-cmd="dpkg-query -W -f='${Package}=${Version}\n' > packages.txt">복사</button>
+          </div>
+          <div class="help-cmd-row">
+            <code>dpkg -l &gt; packages.txt</code>
+            <button type="button" class="btn btn-secondary btn-sm" data-copy-cmd="dpkg -l > packages.txt">복사</button>
+          </div>
+          <p class="muted small">
+            • <code>dpkg -l</code>은 설치됨(<code>ii</code>, <code>hi</code>) 항목만 자동 추출하고 삭제 잔여 설정(<code>rc</code>)은 제외합니다.<br />
+            • Epoch(<code>1:9.2p1</code>), 아키텍처 접미사(<code>:amd64</code>), 패키지명(<code>linux-image-*</code>→<code>kernel</code>, <code>apache2</code>→<code>httpd</code>, <code>libssl*</code>→<code>openssl</code>, <code>libc6</code>→<code>glibc</code>)이 자동 정규화됩니다.
+          </p>
+        </div>
+
+        <div class="help-section">
+          <h4>🧩 기타 기술스택 (<code>pip</code> · <code>npm</code> · Java/Spring · Docker 등)</h4>
+          <p class="muted small">OS 패키지와 애플리케이션 라이브러리를 한 입력창에 섞어서 넣어도 모두 함께 인식됩니다.</p>
+          <div class="help-cmd-row">
+            <code>pip freeze &gt; requirements.txt</code>
+            <button type="button" class="btn btn-secondary btn-sm" data-copy-cmd="pip freeze > requirements.txt">복사</button>
+          </div>
+          <div class="help-cmd-row">
+            <code>python3 -m pip list --format=freeze &gt; requirements.txt</code>
+            <button type="button" class="btn btn-secondary btn-sm" data-copy-cmd="python3 -m pip list --format=freeze > requirements.txt">복사</button>
+          </div>
+          <div class="help-cmd-row">
+            <code>npm list --depth=0</code>
+            <button type="button" class="btn btn-secondary btn-sm" data-copy-cmd="npm list --depth=0">복사</button>
+          </div>
+          <p class="muted small">직접 입력 지원 포맷 예시 (한 줄에 하나씩):</p>
+          <pre class="help-pre">django==5.1.2
+fastapi==0.115.6
+next@15.1.0
+spring-boot-4.1.1
+spring-framework:6.2.3
+log4j-core-2.23.1
+Apache Tomcat 10.1.28
+nginx:1.27.3</pre>
+          <p class="muted small">💡 입력 후 <strong>파싱 미리보기</strong> 버튼을 누르면 저장 전에 패키지명·버전·정규화 결과를 미리 확인할 수 있습니다.</p>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-primary" data-close="asset-help-modal">확인</button>
+      </div>
+    </div>
+  </div>
+
   <div id="toast-container" class="toast-container"></div>
-  <script src="/static/js/app.js?v=20261211a"></script>
+  <script src="/static/js/app.js?v=20261211b"></script>
 </body>
 </html>
