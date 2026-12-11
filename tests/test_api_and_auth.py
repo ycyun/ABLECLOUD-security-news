@@ -92,3 +92,37 @@ def test_db_export_and_import_roundtrip(client):
 
     restored_tags = [p["tag"] for p in client.get("/api/assets").json()]
     assert restored_tags == ["backup-node"]
+
+
+def test_stats_tz_offset_and_local_datetime_format(client):
+    from datetime import datetime, timezone
+    from app.services.command_handler import _format_local_datetime
+
+    # Insert an article published at current UTC time
+    now_iso = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+    with db.connection() as conn:
+        feed_id = conn.execute("SELECT id FROM feeds LIMIT 1").fetchone()["id"]
+        conn.execute(
+            """
+            INSERT INTO articles (feed_id, guid_hash, title, link, raw_summary, published_at, fetched_at)
+            VALUES (?, 'tz-test-guid', 'TZ Test Notice', 'https://example.com/tz', 'desc', ?, ?)
+            """,
+            (feed_id, now_iso, now_iso),
+        )
+
+    # KST (UTC+9 -> getTimezoneOffset() == -540) and UTC (0) both return valid stats including this article
+    res_kst = client.get("/api/stats?tz_offset=-540")
+    assert res_kst.status_code == 200
+    assert res_kst.json()["today_articles"] >= 1
+
+    res_utc = client.get("/api/stats?tz_offset=0")
+    assert res_utc.status_code == 200
+    assert res_utc.json()["today_articles"] >= 1
+
+    # Invalid out-of-range offset is rejected cleanly
+    assert client.get("/api/stats?tz_offset=9999").status_code == 422
+
+    # Bot helper converts UTC ISO strings to non-empty local string without crashing
+    formatted = _format_local_datetime("2026-12-11T01:24:33+00:00")
+    assert formatted.startswith("2026-12-11") or formatted.startswith("2026-12-10")
+    assert _format_local_datetime("없음") == "없음"

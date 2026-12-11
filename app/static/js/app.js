@@ -31,9 +31,85 @@ function esc(val) {
     .replace(/'/g, "&#39;");
 }
 
+const BROWSER_TIMEZONE = (() => {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || "";
+  } catch {
+    return "";
+  }
+})();
+
+function parseUtcDate(iso) {
+  if (!iso) return null;
+  const raw = String(iso).trim();
+  if (!raw) return null;
+  // Date-only strings (YYYY-MM-DD) have no time component and should not shift across timezones
+  if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) return null;
+
+  let normalized = raw;
+  if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}/.test(normalized)) {
+    normalized = normalized.replace(" ", "T");
+  }
+  // Treat timezone-less ISO datetimes (e.g. NVD API "2026-12-09T15:56:16.117") as UTC
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/.test(normalized)) {
+    normalized += "Z";
+  }
+  const d = new Date(normalized);
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+
 function fmtDate(iso) {
   if (!iso) return "-";
-  return String(iso).slice(0, 16).replace("T", " ");
+  const raw = String(iso).trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) return raw;
+  const d = parseUtcDate(raw);
+  if (!d) return raw.slice(0, 16).replace("T", " ");
+
+  if (BROWSER_TIMEZONE) {
+    try {
+      const parts = new Intl.DateTimeFormat("sv-SE", {
+        timeZone: BROWSER_TIMEZONE,
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: false,
+      }).formatToParts(d);
+      const map = Object.fromEntries(parts.map((p) => [p.type, p.value]));
+      const hh = map.hour === "24" ? "00" : map.hour;
+      return `${map.year}-${map.month}-${map.day} ${hh}:${map.minute}`;
+    } catch {
+      // Fallback to Date local getters below
+    }
+  }
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function fmtDateOnly(iso) {
+  if (!iso) return "-";
+  const raw = String(iso).trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) return raw;
+  const d = parseUtcDate(raw);
+  if (!d) return raw.slice(0, 10);
+
+  if (BROWSER_TIMEZONE) {
+    try {
+      const parts = new Intl.DateTimeFormat("sv-SE", {
+        timeZone: BROWSER_TIMEZONE,
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+      }).formatToParts(d);
+      const map = Object.fromEntries(parts.map((p) => [p.type, p.value]));
+      return `${map.year}-${map.month}-${map.day}`;
+    } catch {
+      // Fallback to Date local getters below
+    }
+  }
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
 
 function isPlainLeftClick(e) {
@@ -278,7 +354,8 @@ async function refreshAllCoreData() {
 // ---------- Dashboard Stats & Articles ----------
 async function loadStats() {
   try {
-    const s = await api("/api/stats");
+    const tzOffset = new Date().getTimezoneOffset();
+    const s = await api(`/api/stats?tz_offset=${encodeURIComponent(tzOffset)}`);
     document.getElementById("kpi-total").textContent = s.total_articles;
     document.getElementById("kpi-today").textContent = `오늘 수집: ${s.today_articles}건`;
     document.getElementById("kpi-urgent").textContent = s.urgent_articles;
@@ -286,8 +363,9 @@ async function loadStats() {
     document.getElementById("kpi-asset-profiles").textContent = `활성 자산 태그: ${s.active_asset_profiles}개`;
     document.getElementById("kpi-channels").textContent = `${s.active_channels}개`;
     document.getElementById("kpi-success-rate").textContent = `성공률 ${s.delivery_success_rate}% (${s.logs_sent}성공/${s.logs_failed}실패)`;
+    const tzLabel = BROWSER_TIMEZONE ? ` (${BROWSER_TIMEZONE})` : "";
     document.getElementById("last-sync-label").textContent = s.last_sync_at
-      ? `마지막 동기화: ${fmtDate(s.last_sync_at)}`
+      ? `마지막 동기화: ${fmtDate(s.last_sync_at)}${tzLabel}`
       : "마지막 동기화: 아직 수집 전";
 
     const uBadge = document.getElementById("nav-badge-urgent");
@@ -771,7 +849,7 @@ function renderAdminCvePickerList() {
   }
   wrap.innerHTML = filtered.slice(0, 150).map((it) => {
     const pkgs = (it.affected_packages || []).slice(0, 2).join(", ");
-    const dateStr = (it.latest_published_at || "").slice(0, 10);
+    const dateStr = fmtDateOnly(it.latest_published_at);
     return `
       <label class="checkbox-inline">
         <input type="checkbox" name="admin-cve-pick" value="${esc(it.cve_id)}" ${checkedSet.has(it.cve_id) ? "checked" : ""} />
