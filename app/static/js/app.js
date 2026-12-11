@@ -15,6 +15,7 @@ const state = {
   assetProfiles: [],
   selectedAssetProfile: null,
   currentCve: null,
+  logTab: "delivery",
 };
 
 const TAB_TITLES = {
@@ -23,7 +24,7 @@ const TAB_TITLES = {
   assets: "자산 / 기술스택 관리 (rpm -qa)",
   feeds: "RSS 피드 관리",
   channels: "봇 채널 설정 (Telegram · Discord · Synology Chat)",
-  logs: "알림 발송 이력 로그",
+  logs: "통합 로그 센터 (발송 · 수집 · 인증 · 감사 · 봇)",
   settings: "관리자 메뉴",
 };
 
@@ -300,7 +301,7 @@ function parseCurrentRoute() {
   if (path === "/assets") return { tab: "assets" };
   if (path === "/feeds") return { tab: "feeds" };
   if (path === "/channels") return { tab: "channels" };
-  if (path === "/logs") return { tab: "logs" };
+  if (path === "/logs") return { tab: "logs", logType: params.get("type") || "delivery" };
   if (path === "/settings" || path === "/admin") return { tab: "settings" };
   return { tab: "dashboard", assetTag: params.get("asset") || "" };
 }
@@ -330,6 +331,10 @@ async function applyCurrentRoute() {
     state.articles.page = 1;
     document.getElementById("asset-tag-filter").value = route.assetTag;
   }
+  if (route.tab === "logs") {
+    const validLogTabs = ["delivery", "sync", "auth", "audit", "bot_commands"];
+    state.logTab = validLogTabs.includes(route.logType) ? route.logType : "delivery";
+  }
   switchTab(route.tab, { updateUrl: false });
 }
 
@@ -355,6 +360,8 @@ function switchTab(tabName, { updateUrl = true } = {}) {
       } else if (state.cveFilter.asset_impacted_only) {
         url = `/cve?asset=__ANY__`;
       }
+    } else if (tabName === "logs" && state.logTab && state.logTab !== "delivery") {
+      url = `/logs?type=${encodeURIComponent(state.logTab)}`;
     }
     pushRoute(url);
   }
@@ -364,7 +371,7 @@ function switchTab(tabName, { updateUrl = true } = {}) {
   if (tabName === "assets") { loadAssetProfiles(); }
   if (tabName === "feeds") { loadFeeds(); }
   if (tabName === "channels") { loadChannels(); }
-  if (tabName === "logs") { loadLogs(); }
+  if (tabName === "logs") { selectLogSubTab(state.logTab || "delivery", { updateUrl: false }); }
   if (tabName === "settings") { loadSettings(); loadAdminCvePicker(); pollCveBatchStatus(false); }
 }
 
@@ -1290,49 +1297,338 @@ function openChannelModal(ch = null) {
   document.getElementById("channel-modal").classList.remove("hidden");
 }
 
-// ---------- Delivery Logs ----------
+// ---------- Unified Logs Center ----------
+const LOG_TAB_META = {
+  delivery: {
+    title: "📨 알림 발송 이력 & 오류 로그",
+    desc: "각 메신저 채널로 전송된 성공/실패 기록을 확인하고 실패 항목을 재전송합니다.",
+    endpoint: "/api/logs",
+    clearLabel: "모든 발송 이력 로그",
+    statusOptions: [
+      { value: "", label: "전체 상태" },
+      { value: "sent", label: "성공" },
+      { value: "failed", label: "실패" },
+    ],
+    secondaryParam: "platform",
+    secondaryOptions: [
+      { value: "", label: "전체 플랫폼" },
+      { value: "telegram", label: "Telegram" },
+      { value: "discord", label: "Discord" },
+      { value: "synology", label: "Synology Chat" },
+    ],
+    searchPlaceholder: "채널명, 공지 제목, 오류 검색...",
+  },
+  sync: {
+    title: "🔄 RSS 동기화 · 수집 로그",
+    desc: "자동 스케줄러 및 수동 RSS 수집의 피드별 실행 결과, 신규 공지 수, 소요 시간을 추적합니다.",
+    endpoint: "/api/logs/sync",
+    clearLabel: "모든 동기화·수집 로그",
+    statusOptions: [
+      { value: "", label: "전체 상태" },
+      { value: "ok", label: "성공" },
+      { value: "error", label: "오류" },
+    ],
+    secondaryParam: "trigger_type",
+    secondaryOptions: [
+      { value: "", label: "전체 실행 유형" },
+      { value: "scheduled", label: "자동 스케줄" },
+      { value: "manual_all", label: "수동 전체 수집" },
+      { value: "manual_single", label: "수동 개별 수집" },
+    ],
+    searchPlaceholder: "피드명, 출처, 실행자, 오류 검색...",
+  },
+  auth: {
+    title: "🔐 로그인 · 인증 보안 로그",
+    desc: "관리자 로그인 성공/실패, 최초 설정, 로그아웃, 비밀번호 변경 시 접속 IP와 User-Agent를 기록합니다.",
+    endpoint: "/api/logs/auth",
+    clearLabel: "모든 로그인·인증 로그",
+    statusOptions: [
+      { value: "", label: "전체 상태" },
+      { value: "success", label: "성공" },
+      { value: "failed", label: "실패" },
+    ],
+    secondaryParam: "event_type",
+    secondaryOptions: [
+      { value: "", label: "전체 이벤트" },
+      { value: "login", label: "로그인" },
+      { value: "logout", label: "로그아웃" },
+      { value: "setup", label: "초기 계정 설정" },
+      { value: "change_password", label: "비밀번호 변경" },
+    ],
+    searchPlaceholder: "계정명, IP, 상세 사유 검색...",
+  },
+  audit: {
+    title: "🧾 감사 로그 (Audit Trail)",
+    desc: "피드, 자산 태그, 봇 채널, 시스템·AI 설정, DB 백업/복원 등 주요 변경 이력을 추적합니다.",
+    endpoint: "/api/logs/audit",
+    clearLabel: "모든 감사(Audit) 로그",
+    statusOptions: [
+      { value: "", label: "전체 결과" },
+      { value: "success", label: "성공" },
+      { value: "failed", label: "실패" },
+    ],
+    secondaryParam: "resource_type",
+    secondaryOptions: [
+      { value: "", label: "전체 리소스" },
+      { value: "feed", label: "RSS 피드" },
+      { value: "asset", label: "자산 태그" },
+      { value: "channel", label: "봇 채널" },
+      { value: "settings", label: "시스템 설정" },
+      { value: "article", label: "공지" },
+      { value: "cve", label: "CVE" },
+      { value: "database", label: "데이터베이스" },
+      { value: "logs", label: "로그" },
+    ],
+    searchPlaceholder: "수행자, 액션, 대상명, IP 검색...",
+  },
+  bot_commands: {
+    title: "🤖 봇 명령어 · 웹훅 수신 로그",
+    desc: "Synology Chat(!명령어), Telegram(/명령어), Discord(!명령어)로 수신된 명령어와 토큰 거부 이력을 확인합니다.",
+    endpoint: "/api/logs/bot-commands",
+    clearLabel: "모든 봇 명령어 로그",
+    statusOptions: [
+      { value: "", label: "전체 상태" },
+      { value: "ok", label: "정상 응답" },
+      { value: "rejected", label: "인증 거부" },
+      { value: "error", label: "오류" },
+    ],
+    secondaryParam: "platform",
+    secondaryOptions: [
+      { value: "", label: "전체 플랫폼" },
+      { value: "synology", label: "Synology Chat" },
+      { value: "telegram", label: "Telegram" },
+      { value: "discord", label: "Discord" },
+    ],
+    searchPlaceholder: "명령어, 입력 텍스트, 사용자, 채널 검색...",
+  },
+};
+
+function populateLogFilters(tabKey) {
+  const meta = LOG_TAB_META[tabKey] || LOG_TAB_META.delivery;
+  const statusEl = document.getElementById("log-status-filter");
+  const secEl = document.getElementById("log-secondary-filter");
+  const searchEl = document.getElementById("log-search-input");
+  if (statusEl) {
+    statusEl.innerHTML = meta.statusOptions.map((o) => `<option value="${esc(o.value)}">${esc(o.label)}</option>`).join("");
+  }
+  if (secEl) {
+    secEl.innerHTML = meta.secondaryOptions.map((o) => `<option value="${esc(o.value)}">${esc(o.label)}</option>`).join("");
+  }
+  if (searchEl) {
+    searchEl.value = "";
+    searchEl.placeholder = meta.searchPlaceholder;
+  }
+  const titleEl = document.getElementById("log-section-title");
+  const descEl = document.getElementById("log-section-desc");
+  if (titleEl) titleEl.textContent = meta.title;
+  if (descEl) descEl.textContent = meta.desc;
+
+  const csvBtn = document.getElementById("export-logs-csv-btn");
+  const jsonBtn = document.getElementById("export-logs-json-btn");
+  if (csvBtn) csvBtn.href = `/api/logs/export?category=${encodeURIComponent(tabKey)}&format=csv`;
+  if (jsonBtn) jsonBtn.href = `/api/logs/export?category=${encodeURIComponent(tabKey)}&format=json`;
+}
+
+function selectLogSubTab(tabKey, { updateUrl = true } = {}) {
+  const key = LOG_TAB_META[tabKey] ? tabKey : "delivery";
+  state.logTab = key;
+  document.querySelectorAll("#log-subtab-pills .pill, #log-summary-grid .log-kpi-card").forEach((el) => {
+    el.classList.toggle("active", el.dataset.logTab === key);
+  });
+  populateLogFilters(key);
+  if (updateUrl && state.tab === "logs") {
+    pushRoute(key === "delivery" ? "/logs" : `/logs?type=${encodeURIComponent(key)}`, true);
+  }
+  loadLogs();
+}
+
+async function loadLogSummary() {
+  try {
+    const s = await api("/api/logs/summary");
+    const setText = (id, text) => {
+      const el = document.getElementById(id);
+      if (el) el.textContent = text;
+    };
+    setText("log-kpi-delivery", s.delivery.total);
+    setText("log-kpi-delivery-sub", `실패 ${s.delivery.issues}건`);
+    setText("log-kpi-sync", s.sync.total);
+    setText("log-kpi-sync-sub", `오류 ${s.sync.issues}건`);
+    setText("log-kpi-auth", s.auth.total);
+    setText("log-kpi-auth-sub", `실패 ${s.auth.issues}건`);
+    setText("log-kpi-audit", s.audit.total);
+    setText("log-kpi-audit-sub", `실패 ${s.audit.issues}건`);
+    setText("log-kpi-bot", s.bot_commands.total);
+    setText("log-kpi-bot-sub", `거부/오류 ${s.bot_commands.issues}건`);
+  } catch {
+    // Non-fatal summary failure
+  }
+}
+
+function formatTriggerLabel(t) {
+  if (t === "scheduled") return "자동 스케줄";
+  if (t === "manual_all") return "수동 전체";
+  if (t === "manual_single") return "수동 개별";
+  return t || "-";
+}
+
+function formatAuthEventLabel(ev) {
+  if (ev === "login") return "로그인";
+  if (ev === "logout") return "로그아웃";
+  if (ev === "setup") return "초기 설정";
+  if (ev === "change_password") return "비밀번호 변경";
+  return ev || "-";
+}
+
+function formatAuditDetails(details) {
+  if (!details || typeof details !== "object" || !Object.keys(details).length) return "-";
+  const raw = JSON.stringify(details);
+  const clipped = raw.length > 220 ? raw.slice(0, 219) + "…" : raw;
+  return `<code class="log-detail-code">${esc(clipped)}</code>`;
+}
+
 async function loadLogs() {
-  const statusF = document.getElementById("log-status-filter").value;
-  const platF = document.getElementById("log-platform-filter").value;
+  const key = state.logTab || "delivery";
+  const meta = LOG_TAB_META[key] || LOG_TAB_META.delivery;
+  const statusF = document.getElementById("log-status-filter")?.value || "";
+  const secF = document.getElementById("log-secondary-filter")?.value || "";
+  const searchF = (document.getElementById("log-search-input")?.value || "").trim();
+
   const p = new URLSearchParams();
   if (statusF) p.set("status", statusF);
-  if (platF) p.set("platform", platF);
-  const logs = await api(`/api/logs?${p.toString()}`);
+  if (secF) p.set(meta.secondaryParam, secF);
+  if (searchF) p.set("search", searchF);
+
+  const [logs] = await Promise.all([api(`${meta.endpoint}?${p.toString()}`), loadLogSummary()]);
   const wrap = document.getElementById("logs-table-wrap");
   if (!logs.length) {
-    wrap.innerHTML = `<div class="empty-state">발송 이력이 없습니다.</div>`;
+    wrap.innerHTML = `<div class="empty-state">조건에 해당하는 로그가 없습니다.</div>`;
     return;
   }
+
+  if (key === "delivery") {
+    wrap.innerHTML = `
+      <table>
+        <thead><tr><th>시각</th><th>상태</th><th>플랫폼 · 채널</th><th>대상 공지</th><th>오류 메시지</th><th>작업</th></tr></thead>
+        <tbody>
+          ${logs.map((l) => `
+            <tr>
+              <td class="small muted">${esc(fmtDate(l.sent_at))}</td>
+              <td><span class="badge ${l.status === "sent" ? "badge-ok" : "badge-urgent"}">${l.status === "sent" ? "성공" : "실패"}</span></td>
+              <td>${esc(l.platform)} · <strong>${esc(l.channel_name)}</strong></td>
+              <td>${esc(l.target_title)}</td>
+              <td class="small" style="color:var(--danger)">${esc(l.error_message || "-")}</td>
+              <td>${l.status === "failed" && l.article_id ? `<button class="btn btn-secondary btn-sm btn-retry-log" data-id="${l.id}">재전송</button>` : "-"}</td>
+            </tr>
+          `).join("")}
+        </tbody>
+      </table>
+    `;
+    wrap.querySelectorAll(".btn-retry-log").forEach((b) => {
+      b.addEventListener("click", async () => {
+        b.disabled = true;
+        try {
+          const res = await api(`/api/logs/${b.dataset.id}/retry`, { method: "POST" });
+          showToast(res.status === "sent" ? "재전송 성공!" : `재전송 실패: ${res.error}`, res.status === "sent" ? "ok" : "error");
+          await loadLogs();
+          loadStats();
+        } catch (err) {
+          showToast(err.message, "error");
+        }
+      });
+    });
+    return;
+  }
+
+  if (key === "sync") {
+    wrap.innerHTML = `
+      <table>
+        <thead><tr><th>시각</th><th>유형</th><th>상태</th><th>피드</th><th>수집 · 신규 · 발송</th><th>소요</th><th>실행자</th><th>오류</th></tr></thead>
+        <tbody>
+          ${logs.map((l) => `
+            <tr>
+              <td class="small muted">${esc(fmtDate(l.created_at))}</td>
+              <td><span class="badge badge-info">${esc(formatTriggerLabel(l.trigger_type))}</span></td>
+              <td><span class="badge ${l.status === "ok" ? "badge-ok" : "badge-urgent"}">${l.status === "ok" ? "성공" : "오류"}</span></td>
+              <td><span class="muted small">[${esc(l.source_group || "-")}]</span> <strong>${esc(l.feed_name)}</strong></td>
+              <td class="small">조회 ${l.fetched_entries} · 신규 <strong>${l.new_articles}</strong> · CVE ${l.enriched_cves} · 발송 ${l.dispatched}${l.initial_sync_skipped ? ` <span class="muted">(초기 알림생략)</span>` : ""}</td>
+              <td class="small muted">${l.duration_ms}ms</td>
+              <td class="small">${esc(l.actor)}</td>
+              <td class="small" style="color:var(--danger)">${esc(l.error_message || "-")}</td>
+            </tr>
+          `).join("")}
+        </tbody>
+      </table>
+    `;
+    return;
+  }
+
+  if (key === "auth") {
+    wrap.innerHTML = `
+      <table>
+        <thead><tr><th>시각</th><th>이벤트</th><th>결과</th><th>계정</th><th>클라이언트 IP</th><th>상세</th><th>User-Agent</th></tr></thead>
+        <tbody>
+          ${logs.map((l) => `
+            <tr>
+              <td class="small muted">${esc(fmtDate(l.created_at))}</td>
+              <td><span class="badge badge-info">${esc(formatAuthEventLabel(l.event_type))}</span></td>
+              <td><span class="badge ${l.status === "success" ? "badge-ok" : "badge-urgent"}">${l.status === "success" ? "성공" : "실패"}</span></td>
+              <td><strong>${esc(l.username || "-")}</strong></td>
+              <td class="small"><code>${esc(l.client_ip || "-")}</code></td>
+              <td class="small">${esc(l.detail || "-")}</td>
+              <td class="small muted" title="${esc(l.user_agent || "")}">${esc((l.user_agent || "-").slice(0, 52))}${(l.user_agent || "").length > 52 ? "…" : ""}</td>
+            </tr>
+          `).join("")}
+        </tbody>
+      </table>
+    `;
+    return;
+  }
+
+  if (key === "audit") {
+    wrap.innerHTML = `
+      <table>
+        <thead><tr><th>시각</th><th>수행자</th><th>액션</th><th>대상</th><th>결과</th><th>IP</th><th>변경 상세</th></tr></thead>
+        <tbody>
+          ${logs.map((l) => `
+            <tr>
+              <td class="small muted">${esc(fmtDate(l.created_at))}</td>
+              <td><strong>${esc(l.actor)}</strong></td>
+              <td><code>${esc(l.action)}</code></td>
+              <td class="small"><span class="badge badge-info">${esc(l.resource_type)}</span> ${esc(l.resource_name || l.resource_id || "-")}</td>
+              <td><span class="badge ${l.status === "success" ? "badge-ok" : "badge-urgent"}">${l.status === "success" ? "성공" : "실패"}</span></td>
+              <td class="small"><code>${esc(l.client_ip || "-")}</code></td>
+              <td>${formatAuditDetails(l.details)}</td>
+            </tr>
+          `).join("")}
+        </tbody>
+      </table>
+    `;
+    return;
+  }
+
+  // bot_commands
   wrap.innerHTML = `
     <table>
-      <thead><tr><th>시각</th><th>상태</th><th>플랫폼 · 채널</th><th>대상 공지</th><th>오류 메시지</th><th>작업</th></tr></thead>
+      <thead><tr><th>시각</th><th>플랫폼 · 채널</th><th>상태</th><th>사용자</th><th>명령어 / 입력</th><th>소요 · IP</th><th>응답 / 오류</th></tr></thead>
       <tbody>
-        ${logs.map((l) => `
-          <tr>
-            <td class="small muted">${esc(fmtDate(l.sent_at))}</td>
-            <td><span class="badge ${l.status === "sent" ? "badge-ok" : "badge-urgent"}">${l.status === "sent" ? "성공" : "실패"}</span></td>
-            <td>${esc(l.platform)} · <strong>${esc(l.channel_name)}</strong></td>
-            <td>${esc(l.target_title)}</td>
-            <td class="small" style="color:var(--danger)">${esc(l.error_message || "-")}</td>
-            <td>${l.status === "failed" && l.article_id ? `<button class="btn btn-secondary btn-sm btn-retry-log" data-id="${l.id}">재전송</button>` : "-"}</td>
-          </tr>
-        `).join("")}
+        ${logs.map((l) => {
+          const stCls = l.status === "ok" ? "badge-ok" : (l.status === "rejected" ? "badge-warn" : "badge-urgent");
+          const stLabel = l.status === "ok" ? "정상" : (l.status === "rejected" ? "거부" : "오류");
+          return `
+            <tr>
+              <td class="small muted">${esc(fmtDate(l.created_at))}</td>
+              <td class="small"><strong>${esc(l.platform)}</strong>${l.channel_ref ? ` · ${esc(l.channel_ref)}` : ""}</td>
+              <td><span class="badge ${stCls}">${stLabel}</span></td>
+              <td class="small">${esc(l.sender || "-")}</td>
+              <td class="small"><code>${esc(l.command || "-")}</code> <span class="muted">${esc(l.raw_text || "")}</span></td>
+              <td class="small muted">${l.duration_ms}ms${l.client_ip ? `<br/><code>${esc(l.client_ip)}</code>` : ""}</td>
+              <td class="small">${l.error_message ? `<span style="color:var(--danger)">${esc(l.error_message)}</span>` : `<span class="muted">${esc((l.response_preview || "-").slice(0, 90))}${(l.response_preview || "").length > 90 ? "…" : ""}</span>`}</td>
+            </tr>
+          `;
+        }).join("")}
       </tbody>
     </table>
   `;
-  wrap.querySelectorAll(".btn-retry-log").forEach((b) => {
-    b.addEventListener("click", async () => {
-      b.disabled = true;
-      try {
-        const res = await api(`/api/logs/${b.dataset.id}/retry`, { method: "POST" });
-        showToast(res.status === "sent" ? "재전송 성공!" : `재전송 실패: ${res.error}`, res.status === "sent" ? "ok" : "error");
-        await loadLogs();
-        loadStats();
-      } catch (err) {
-        showToast(err.message, "error");
-      }
-    });
-  });
 }
 
 // ---------- Settings ----------
@@ -1566,6 +1862,7 @@ function bindEvents() {
       await refreshAllCoreData();
       if (state.tab === "dashboard") await loadArticles();
       if (state.tab === "cve") await loadCveList();
+      if (state.tab === "logs") await loadLogs();
     } catch (err) {
       showToast(err.message, "error");
     } finally {
@@ -1847,16 +2144,26 @@ function bindEvents() {
     }
   });
 
-  // Logs
+  // Unified Logs Center
+  document.querySelectorAll("#log-subtab-pills .pill, #log-summary-grid .log-kpi-card").forEach((el) => {
+    el.addEventListener("click", () => selectLogSubTab(el.dataset.logTab));
+  });
   on("log-status-filter", "change", loadLogs);
-  on("log-platform-filter", "change", loadLogs);
+  on("log-secondary-filter", "change", loadLogs);
+  let logSearchTimer = null;
+  on("log-search-input", "input", () => {
+    clearTimeout(logSearchTimer);
+    logSearchTimer = setTimeout(loadLogs, 220);
+  });
   on("refresh-logs-btn", "click", loadLogs);
   on("clear-logs-btn", "click", async () => {
-    if (!confirm("모든 발송 이력 로그를 삭제할까요?")) return;
-    await api("/api/logs", { method: "DELETE" });
+    const key = state.logTab || "delivery";
+    const meta = LOG_TAB_META[key] || LOG_TAB_META.delivery;
+    if (!confirm(`${meta.clearLabel}를 삭제할까요?`)) return;
+    await api(meta.endpoint, { method: "DELETE" });
     showToast("로그가 초기화되었습니다.", "ok");
-    loadLogs();
-    loadStats();
+    await loadLogs();
+    if (key === "delivery") loadStats();
   });
 
   // Admin CVE batch refresh controls

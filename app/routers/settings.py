@@ -6,11 +6,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, Response, UploadFile
 from pydantic import BaseModel
 
 from app.database import db
 from app.security import is_masked_placeholder, mask_secret, require_auth
+from app.services.activity_logger import record_audit_log
 from app.services.delivery_policy import get_platform_delivery_defaults, save_platform_delivery_defaults
 from app.services.summarizer import list_ollama_models
 
@@ -58,7 +59,11 @@ def get_settings() -> dict[str, Any]:
 
 
 @router.put("")
-def update_settings(body: SettingsUpdate) -> dict[str, Any]:
+def update_settings(
+    body: SettingsUpdate,
+    request: Request,
+    user_ctx: dict[str, Any] = Depends(require_auth),
+) -> dict[str, Any]:
     updates: dict[str, str] = {}
     if body.poll_interval_minutes is not None:
         interval = max(1, min(1440, int(body.poll_interval_minutes)))
@@ -86,9 +91,11 @@ def update_settings(body: SettingsUpdate) -> dict[str, Any]:
     if body.nvd_api_key is not None and not is_masked_placeholder(body.nvd_api_key):
         updates["nvd_api_key"] = body.nvd_api_key.strip()
 
+    changed_delivery_defaults = False
     if body.channel_delivery_defaults is not None:
         try:
             save_platform_delivery_defaults(body.channel_delivery_defaults)
+            changed_delivery_defaults = True
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -100,6 +107,26 @@ def update_settings(body: SettingsUpdate) -> dict[str, Any]:
 
         reschedule_poll_job(int(updates["poll_interval_minutes"]))
 
+    changed_keys = list(updates.keys())
+    if changed_delivery_defaults:
+        changed_keys.append("channel_delivery_defaults")
+    if changed_keys:
+        audit_details: dict[str, Any] = {"changed_keys": changed_keys}
+        if "auth_enabled" in updates:
+            audit_details["auth_enabled"] = updates["auth_enabled"]
+        if "poll_interval_minutes" in updates:
+            audit_details["poll_interval_minutes"] = updates["poll_interval_minutes"]
+        if changed_delivery_defaults:
+            audit_details["channel_delivery_defaults"] = body.channel_delivery_defaults
+        record_audit_log(
+            action="settings.update",
+            resource_type="settings",
+            resource_name="시스템 설정",
+            user_ctx=user_ctx,
+            request=request,
+            details=audit_details,
+        )
+
     return get_settings()
 
 
@@ -109,7 +136,10 @@ async def get_ollama_models(base_url: str | None = Query(default=None)) -> dict[
 
 
 @router.get("/db/export")
-def export_database() -> Response:
+def export_database(
+    request: Request,
+    user_ctx: dict[str, Any] = Depends(require_auth),
+) -> Response:
     """Create a WAL-consistent SQLite backup snapshot and return it as a downloadable .db file."""
     with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tmp:
         tmp_path = Path(tmp.name)
@@ -127,6 +157,14 @@ def export_database() -> Response:
 
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     filename = f"vulnwatch_backup_{stamp}.db"
+    record_audit_log(
+        action="database.export",
+        resource_type="database",
+        resource_name=filename,
+        user_ctx=user_ctx,
+        request=request,
+        details={"size_bytes": len(content)},
+    )
     return Response(
         content=content,
         media_type="application/octet-stream",
@@ -135,7 +173,11 @@ def export_database() -> Response:
 
 
 @router.post("/db/import")
-async def import_database(file: UploadFile = File(...)) -> dict[str, Any]:
+async def import_database(
+    request: Request,
+    file: UploadFile = File(...),
+    user_ctx: dict[str, Any] = Depends(require_auth),
+) -> dict[str, Any]:
     """Validate and atomically restore an uploaded SQLite .db backup into the live database."""
     raw = await file.read()
     if not raw or len(raw) < 100 or len(raw) > 200 * 1024 * 1024:
@@ -210,6 +252,14 @@ async def import_database(file: UploadFile = File(...)) -> dict[str, Any]:
                 "channels": conn.execute("SELECT COUNT(*) FROM channels").fetchone()[0],
                 "cve_cache": conn.execute("SELECT COUNT(*) FROM cve_cache").fetchone()[0],
             }
+        record_audit_log(
+            action="database.import",
+            resource_type="database",
+            resource_name=file.filename or "backup.db",
+            user_ctx=user_ctx,
+            request=request,
+            details={"restored_bytes": len(raw), "summary": summary},
+        )
         return {"ok": True, "restored_bytes": len(raw), "summary": summary}
     finally:
         tmp_path.unlink(missing_ok=True)

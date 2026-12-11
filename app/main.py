@@ -12,7 +12,7 @@ from fastapi.staticfiles import StaticFiles
 
 from app.config import settings
 from app.database import db
-from app.routers import articles, assets, auth, channels, cve, feeds, settings as settings_router, webhooks
+from app.routers import articles, assets, auth, channels, cve, feeds, logs, settings as settings_router, webhooks
 from app.services.notifiers.discord_bot import discord_bot_manager
 from app.services.notifiers.telegram import telegram_poller
 from app.services.rss_fetcher import sync_all_enabled_feeds
@@ -31,7 +31,7 @@ POLL_JOB_ID = "vulnwatch_rss_poll"
 async def _scheduled_rss_poll() -> None:
     logger.info("Running scheduled RSS feed sync...")
     try:
-        results = await sync_all_enabled_feeds(notify=True)
+        results = await sync_all_enabled_feeds(notify=True, trigger_type="scheduled", actor="scheduler")
         total_new = sum(r.get("new_articles", 0) for r in results)
         total_sent = sum(r.get("dispatched", 0) for r in results)
         logger.info("Scheduled sync finished: %d feeds, %d new, %d alerts sent", len(results), total_new, total_sent)
@@ -98,6 +98,7 @@ app.include_router(articles.router)
 app.include_router(assets.router)
 app.include_router(cve.router)
 app.include_router(channels.router)
+app.include_router(logs.router)
 app.include_router(settings_router.router)
 app.include_router(webhooks.router)
 

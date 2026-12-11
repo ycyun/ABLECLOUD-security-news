@@ -4,6 +4,7 @@ import calendar
 import hashlib
 import json
 import logging
+import time
 from datetime import datetime, timezone
 from typing import Any
 
@@ -12,6 +13,7 @@ import httpx
 
 from app.database import DEFAULT_URGENT_KEYWORDS, db, utc_now_iso
 from app.security import strip_html
+from app.services.activity_logger import record_sync_log
 from app.services.asset_matcher import match_text_against_assets
 from app.services.cve_service import extract_cve_ids, lookup_and_summarize_cve
 from app.services.filter_service import detect_urgent_keywords
@@ -289,25 +291,59 @@ async def ingest_feed_entries(
     }
 
 
-async def sync_single_feed(feed_id: int, notify: bool = True) -> dict[str, Any]:
+async def sync_single_feed(
+    feed_id: int,
+    notify: bool = True,
+    *,
+    trigger_type: str = "manual_single",
+    actor: str = "system",
+) -> dict[str, Any]:
     with db.connection() as conn:
         row = conn.execute("SELECT * FROM feeds WHERE id = ?", (feed_id,)).fetchone()
     if not row:
         raise KeyError("피드를 찾을 수 없습니다.")
     feed = dict(row)
     now = utc_now_iso()
+    started = time.perf_counter()
     try:
         xml_bytes = await fetch_feed_xml(feed["url"])
         entries = parse_rss_xml(xml_bytes)
-        return await ingest_feed_entries(feed, entries, notify=notify)
+        result = await ingest_feed_entries(feed, entries, notify=notify)
+        duration_ms = int((time.perf_counter() - started) * 1000)
+        record_sync_log(
+            trigger_type=trigger_type,
+            feed_id=feed_id,
+            feed_name=feed["name"],
+            source_group=feed.get("source_group", ""),
+            status="ok",
+            fetched_entries=result.get("fetched_entries", 0),
+            new_articles=result.get("new_articles", 0),
+            enriched_cves=result.get("enriched_cves", 0),
+            dispatched=result.get("dispatched", 0),
+            initial_sync_skipped=bool(result.get("initial_sync_skipped_notify")),
+            duration_ms=duration_ms,
+            actor=actor,
+        )
+        return result
     except Exception as exc:
         err_msg = str(exc)[:500]
+        duration_ms = int((time.perf_counter() - started) * 1000)
         logger.warning("Failed to sync feed %s (%s): %s", feed["name"], feed["url"], err_msg)
         with db.connection() as conn:
             conn.execute(
                 "UPDATE feeds SET last_fetched_at = ?, last_status = 'error', last_error = ? WHERE id = ?",
                 (now, err_msg, feed_id),
             )
+        record_sync_log(
+            trigger_type=trigger_type,
+            feed_id=feed_id,
+            feed_name=feed["name"],
+            source_group=feed.get("source_group", ""),
+            status="error",
+            duration_ms=duration_ms,
+            actor=actor,
+            error_message=err_msg,
+        )
         return {
             "feed_id": feed_id,
             "feed_name": feed["name"],
@@ -318,11 +354,16 @@ async def sync_single_feed(feed_id: int, notify: bool = True) -> dict[str, Any]:
         }
 
 
-async def sync_all_enabled_feeds(notify: bool = True) -> list[dict[str, Any]]:
+async def sync_all_enabled_feeds(
+    notify: bool = True,
+    *,
+    trigger_type: str = "scheduled",
+    actor: str = "system",
+) -> list[dict[str, Any]]:
     with db.connection() as conn:
         rows = conn.execute("SELECT id FROM feeds WHERE enabled = 1 ORDER BY id ASC").fetchall()
     results: list[dict[str, Any]] = []
     for row in rows:
-        res = await sync_single_feed(row["id"], notify=notify)
+        res = await sync_single_feed(row["id"], notify=notify, trigger_type=trigger_type, actor=actor)
         results.append(res)
     return results

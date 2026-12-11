@@ -3,11 +3,12 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
 
 from app.database import db
 from app.security import require_auth
+from app.services.activity_logger import record_audit_log
 from app.services.asset_matcher import build_asset_impact_groups
 from app.services.cve_service import count_impacted_cves_by_tag
 from app.services.dispatcher import dispatch_article
@@ -141,7 +142,11 @@ def list_articles(
 
 
 @router.post("/articles/{article_id}/summarize")
-async def summarize_single_article(article_id: int) -> dict[str, Any]:
+async def summarize_single_article(
+    article_id: int,
+    request: Request,
+    user_ctx: dict[str, Any] = Depends(require_auth),
+) -> dict[str, Any]:
     with db.connection() as conn:
         row = conn.execute("SELECT * FROM articles WHERE id = ?", (article_id,)).fetchone()
     if not row:
@@ -151,11 +156,25 @@ async def summarize_single_article(article_id: int) -> dict[str, Any]:
     summary_text, used_ai = await summarize_article(row["title"], row["raw_summary"], cve_list, force_ai=True)
     with db.connection() as conn:
         conn.execute("UPDATE articles SET ai_summary = ? WHERE id = ?", (summary_text, article_id))
+    record_audit_log(
+        action="article.summarize",
+        resource_type="article",
+        resource_id=article_id,
+        resource_name=row["title"][:160],
+        user_ctx=user_ctx,
+        request=request,
+        details={"used_ai": used_ai},
+    )
     return {"ok": True, "article_id": article_id, "ai_summary": summary_text, "used_ai": used_ai}
 
 
 @router.post("/articles/{article_id}/dispatch")
-async def manual_dispatch_article(article_id: int, body: DispatchRequest | None = None) -> dict[str, Any]:
+async def manual_dispatch_article(
+    article_id: int,
+    request: Request,
+    body: DispatchRequest | None = None,
+    user_ctx: dict[str, Any] = Depends(require_auth),
+) -> dict[str, Any]:
     with db.connection() as conn:
         row = conn.execute(
             """
@@ -172,4 +191,16 @@ async def manual_dispatch_article(article_id: int, body: DispatchRequest | None 
     article = _hydrate_article(row)
     channel_ids = body.channel_ids if body else None
     results = await dispatch_article(article, channel_ids=channel_ids, bypass_filters=True)
+    record_audit_log(
+        action="article.dispatch",
+        resource_type="article",
+        resource_id=article_id,
+        resource_name=article["title"][:160],
+        user_ctx=user_ctx,
+        request=request,
+        details={
+            "sent": sum(1 for r in results if r.get("status") == "sent"),
+            "failed": sum(1 for r in results if r.get("status") == "failed"),
+        },
+    )
     return {"ok": True, "results": results}

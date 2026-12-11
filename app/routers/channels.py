@@ -3,11 +3,12 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field
 
 from app.database import db, utc_now_iso
 from app.security import is_masked_placeholder, mask_secret, require_auth, validate_http_url
+from app.services.activity_logger import record_audit_log
 from app.services.delivery_policy import (
     DELIVERY_OVERRIDE_KEYS,
     extract_channel_delivery_override,
@@ -15,7 +16,7 @@ from app.services.delivery_policy import (
     normalize_optional_override_value,
     resolve_channel_delivery_policy,
 )
-from app.services.dispatcher import get_all_channels, get_channel_by_id, send_article_to_channel, send_test_notification
+from app.services.dispatcher import get_all_channels, get_channel_by_id, send_test_notification
 from app.services.notifiers.discord_bot import discord_bot_manager
 from app.services.notifiers.telegram import telegram_poller
 
@@ -114,7 +115,11 @@ def list_channels() -> list[dict[str, Any]]:
 
 
 @router.post("/channels", status_code=status.HTTP_201_CREATED)
-async def create_channel(body: ChannelPayload) -> dict[str, Any]:
+async def create_channel(
+    body: ChannelPayload,
+    request: Request,
+    user_ctx: dict[str, Any] = Depends(require_auth),
+) -> dict[str, Any]:
     try:
         cfg = _merge_config({}, body.config, body.platform)
     except ValueError as exc:
@@ -150,11 +155,25 @@ async def create_channel(body: ChannelPayload) -> dict[str, Any]:
     await _reload_workers()
     ch = get_channel_by_id(new_id)
     assert ch is not None
+    record_audit_log(
+        action="channel.create",
+        resource_type="channel",
+        resource_id=new_id,
+        resource_name=ch["name"],
+        user_ctx=user_ctx,
+        request=request,
+        details={"platform": ch["platform"], "enabled": ch["enabled"]},
+    )
     return _sanitize_channel_for_ui(ch)
 
 
 @router.put("/channels/{channel_id}")
-async def update_channel(channel_id: int, body: ChannelPayload) -> dict[str, Any]:
+async def update_channel(
+    channel_id: int,
+    body: ChannelPayload,
+    request: Request,
+    user_ctx: dict[str, Any] = Depends(require_auth),
+) -> dict[str, Any]:
     existing = get_channel_by_id(channel_id)
     if not existing:
         raise HTTPException(status_code=404, detail="채널을 찾을 수 없습니다.")
@@ -194,11 +213,25 @@ async def update_channel(channel_id: int, body: ChannelPayload) -> dict[str, Any
     await _reload_workers()
     updated = get_channel_by_id(channel_id)
     assert updated is not None
+    record_audit_log(
+        action="channel.update",
+        resource_type="channel",
+        resource_id=channel_id,
+        resource_name=updated["name"],
+        user_ctx=user_ctx,
+        request=request,
+        details={"platform": updated["platform"], "enabled": updated["enabled"]},
+    )
     return _sanitize_channel_for_ui(updated)
 
 
 @router.patch("/channels/{channel_id}/delivery-policy")
-def update_channel_delivery_policy(channel_id: int, body: ChannelDeliveryPolicyPayload) -> dict[str, Any]:
+def update_channel_delivery_policy(
+    channel_id: int,
+    body: ChannelDeliveryPolicyPayload,
+    request: Request,
+    user_ctx: dict[str, Any] = Depends(require_auth),
+) -> dict[str, Any]:
     existing = get_channel_by_id(channel_id)
     if not existing:
         raise HTTPException(status_code=404, detail="채널을 찾을 수 없습니다.")
@@ -222,79 +255,61 @@ def update_channel_delivery_policy(channel_id: int, body: ChannelDeliveryPolicyP
 
     updated = get_channel_by_id(channel_id)
     assert updated is not None
+    record_audit_log(
+        action="channel.delivery_policy",
+        resource_type="channel",
+        resource_id=channel_id,
+        resource_name=updated["name"],
+        user_ctx=user_ctx,
+        request=request,
+        details={"platform": updated["platform"], "override": extract_channel_delivery_override(cfg)},
+    )
     return _sanitize_channel_for_ui(updated)
 
 
 @router.delete("/channels/{channel_id}")
-async def delete_channel(channel_id: int) -> dict[str, Any]:
+async def delete_channel(
+    channel_id: int,
+    request: Request,
+    user_ctx: dict[str, Any] = Depends(require_auth),
+) -> dict[str, Any]:
+    existing = get_channel_by_id(channel_id)
     with db.connection() as conn:
         cur = conn.execute("DELETE FROM channels WHERE id = ?", (channel_id,))
         if cur.rowcount == 0:
             raise HTTPException(status_code=404, detail="채널을 찾을 수 없습니다.")
     await _reload_workers()
+    record_audit_log(
+        action="channel.delete",
+        resource_type="channel",
+        resource_id=channel_id,
+        resource_name=existing["name"] if existing else f"channel#{channel_id}",
+        user_ctx=user_ctx,
+        request=request,
+        details={"platform": existing["platform"] if existing else ""},
+    )
     return {"ok": True}
 
 
 @router.post("/channels/{channel_id}/test")
-async def test_channel(channel_id: int) -> dict[str, Any]:
+async def test_channel(
+    channel_id: int,
+    request: Request,
+    user_ctx: dict[str, Any] = Depends(require_auth),
+) -> dict[str, Any]:
+    existing = get_channel_by_id(channel_id)
     try:
-        return await send_test_notification(channel_id)
+        res = await send_test_notification(channel_id)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-
-
-# ---------- Delivery Logs ----------
-@router.get("/logs")
-def list_delivery_logs(
-    status_filter: str = Query(default="", alias="status"),
-    platform: str = Query(default=""),
-    limit: int = Query(default=100, ge=1, le=500),
-) -> list[dict[str, Any]]:
-    clauses: list[str] = []
-    params: list[Any] = []
-    if status_filter.strip():
-        clauses.append("status = ?")
-        params.append(status_filter.strip())
-    if platform.strip():
-        clauses.append("platform = ?")
-        params.append(platform.strip())
-    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-    with db.connection() as conn:
-        rows = conn.execute(
-            f"SELECT * FROM delivery_logs {where_sql} ORDER BY id DESC LIMIT ?",
-            [*params, limit],
-        ).fetchall()
-    return [dict(r) for r in rows]
-
-
-@router.post("/logs/{log_id}/retry")
-async def retry_delivery_log(log_id: int) -> dict[str, Any]:
-    with db.connection() as conn:
-        log_row = conn.execute("SELECT * FROM delivery_logs WHERE id = ?", (log_id,)).fetchone()
-        if not log_row:
-            raise HTTPException(status_code=404, detail="로그를 찾을 수 없습니다.")
-        if not log_row["article_id"] or not log_row["channel_id"]:
-            raise HTTPException(status_code=400, detail="원본 공지 또는 채널 정보가 없어 재전송할 수 없습니다.")
-        art_row = conn.execute(
-            """
-            SELECT a.*, f.name AS feed_name, f.source_group
-            FROM articles a JOIN feeds f ON f.id = a.feed_id
-            WHERE a.id = ?
-            """,
-            (log_row["article_id"],),
-        ).fetchone()
-    channel = get_channel_by_id(log_row["channel_id"])
-    if not art_row or not channel:
-        raise HTTPException(status_code=404, detail="원본 공지 또는 채널이 삭제되었습니다.")
-
-    article = dict(art_row)
-    article["is_urgent"] = bool(article.get("is_urgent"))
-    article["affected_assets"] = db.parse_json_field(article.pop("affected_assets_json", "[]"), [])
-    return await send_article_to_channel(article, channel)
-
-
-@router.delete("/logs")
-def clear_delivery_logs() -> dict[str, Any]:
-    with db.connection() as conn:
-        conn.execute("DELETE FROM delivery_logs")
-    return {"ok": True}
+    record_audit_log(
+        action="channel.test",
+        resource_type="channel",
+        resource_id=channel_id,
+        resource_name=existing["name"] if existing else f"channel#{channel_id}",
+        user_ctx=user_ctx,
+        request=request,
+        status="success" if res.get("status") == "sent" else "failed",
+        details={"platform": existing["platform"] if existing else "", "error": res.get("error", "")},
+    )
+    return res

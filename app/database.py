@@ -225,6 +225,77 @@ class Database:
 
                 CREATE INDEX IF NOT EXISTS idx_delivery_logs_sent ON delivery_logs(sent_at DESC);
 
+                CREATE TABLE IF NOT EXISTS sync_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    trigger_type TEXT NOT NULL DEFAULT 'manual_single',
+                    feed_id INTEGER,
+                    feed_name TEXT NOT NULL DEFAULT '',
+                    source_group TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'ok',
+                    fetched_entries INTEGER NOT NULL DEFAULT 0,
+                    new_articles INTEGER NOT NULL DEFAULT 0,
+                    enriched_cves INTEGER NOT NULL DEFAULT 0,
+                    dispatched INTEGER NOT NULL DEFAULT 0,
+                    initial_sync_skipped INTEGER NOT NULL DEFAULT 0,
+                    duration_ms INTEGER NOT NULL DEFAULT 0,
+                    actor TEXT NOT NULL DEFAULT 'system',
+                    error_message TEXT DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (feed_id) REFERENCES feeds(id) ON DELETE SET NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_sync_logs_created ON sync_logs(created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_sync_logs_status ON sync_logs(status);
+
+                CREATE TABLE IF NOT EXISTS auth_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    event_type TEXT NOT NULL,
+                    username TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL,
+                    client_ip TEXT NOT NULL DEFAULT '',
+                    user_agent TEXT NOT NULL DEFAULT '',
+                    detail TEXT DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_auth_logs_created ON auth_logs(created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_auth_logs_status ON auth_logs(status);
+
+                CREATE TABLE IF NOT EXISTS audit_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    actor TEXT NOT NULL DEFAULT 'anonymous',
+                    action TEXT NOT NULL,
+                    resource_type TEXT NOT NULL DEFAULT '',
+                    resource_id TEXT NOT NULL DEFAULT '',
+                    resource_name TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'success',
+                    client_ip TEXT NOT NULL DEFAULT '',
+                    details_json TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs(created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_audit_logs_action ON audit_logs(action);
+                CREATE INDEX IF NOT EXISTS idx_audit_logs_resource ON audit_logs(resource_type);
+
+                CREATE TABLE IF NOT EXISTS bot_command_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    platform TEXT NOT NULL,
+                    channel_ref TEXT NOT NULL DEFAULT '',
+                    sender TEXT NOT NULL DEFAULT '',
+                    command TEXT NOT NULL DEFAULT '',
+                    raw_text TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'ok',
+                    response_preview TEXT NOT NULL DEFAULT '',
+                    client_ip TEXT NOT NULL DEFAULT '',
+                    duration_ms INTEGER NOT NULL DEFAULT 0,
+                    error_message TEXT DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_bot_cmd_logs_created ON bot_command_logs(created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_bot_cmd_logs_platform ON bot_command_logs(platform);
+
                 CREATE TABLE IF NOT EXISTS app_settings (
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL

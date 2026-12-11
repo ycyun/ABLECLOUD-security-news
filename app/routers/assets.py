@@ -7,10 +7,11 @@ import re
 from typing import Any
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Response, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile, status
 from pydantic import BaseModel, Field
 
 from app.database import db, utc_now_iso
+from app.services.activity_logger import record_audit_log
 from app.services.asset_matcher import rescan_all_articles
 from app.services.cve_service import count_impacted_cves_by_tag
 from app.services.rpm_parser import get_search_terms, parse_rpm_list
@@ -133,7 +134,11 @@ def preview_rpm_parse(body: RpmPreviewRequest) -> dict[str, Any]:
 
 
 @router.post("", status_code=status.HTTP_201_CREATED)
-def create_asset_profile(body: AssetProfileCreate) -> dict[str, Any]:
+def create_asset_profile(
+    body: AssetProfileCreate,
+    request: Request,
+    user_ctx: dict[str, Any] = Depends(require_auth),
+) -> dict[str, Any]:
     tag = body.tag.strip()
     now = utc_now_iso()
     try:
@@ -162,11 +167,25 @@ def create_asset_profile(body: AssetProfileCreate) -> dict[str, Any]:
     d["package_count"] = pkg_count
     if rescan_info:
         d["rescan"] = rescan_info
+    record_audit_log(
+        action="asset.create",
+        resource_type="asset",
+        resource_id=profile_id,
+        resource_name=tag,
+        user_ctx=user_ctx,
+        request=request,
+        details={"package_count": pkg_count, "enabled": d["enabled"]},
+    )
     return d
 
 
 @router.put("/{profile_id}")
-def update_asset_profile(profile_id: int, body: AssetProfileUpdate) -> dict[str, Any]:
+def update_asset_profile(
+    profile_id: int,
+    body: AssetProfileUpdate,
+    request: Request,
+    user_ctx: dict[str, Any] = Depends(require_auth),
+) -> dict[str, Any]:
     now = utc_now_iso()
     with db.connection() as conn:
         existing = conn.execute("SELECT * FROM asset_profiles WHERE id = ?", (profile_id,)).fetchone()
@@ -184,21 +203,49 @@ def update_asset_profile(profile_id: int, body: AssetProfileUpdate) -> dict[str,
     rescan_all_articles()
     d = dict(row)
     d["enabled"] = bool(d["enabled"])
+    record_audit_log(
+        action="asset.update",
+        resource_type="asset",
+        resource_id=profile_id,
+        resource_name=d["tag"],
+        user_ctx=user_ctx,
+        request=request,
+        details={"enabled": d["enabled"], "description": d["description"]},
+    )
     return d
 
 
 @router.delete("/{profile_id}")
-def delete_asset_profile(profile_id: int) -> dict[str, Any]:
+def delete_asset_profile(
+    profile_id: int,
+    request: Request,
+    user_ctx: dict[str, Any] = Depends(require_auth),
+) -> dict[str, Any]:
     with db.connection() as conn:
+        existing = conn.execute("SELECT tag, package_count FROM asset_profiles WHERE id = ?", (profile_id,)).fetchone()
         cur = conn.execute("DELETE FROM asset_profiles WHERE id = ?", (profile_id,))
         if cur.rowcount == 0:
             raise HTTPException(status_code=404, detail="자산 태그를 찾을 수 없습니다.")
     rescan_all_articles()
+    record_audit_log(
+        action="asset.delete",
+        resource_type="asset",
+        resource_id=profile_id,
+        resource_name=existing["tag"] if existing else f"asset#{profile_id}",
+        user_ctx=user_ctx,
+        request=request,
+        details={"package_count": existing["package_count"] if existing else 0},
+    )
     return {"ok": True}
 
 
 @router.post("/{profile_id}/import-rpm")
-def import_rpm_packages(profile_id: int, body: RpmImportRequest) -> dict[str, Any]:
+def import_rpm_packages(
+    profile_id: int,
+    body: RpmImportRequest,
+    request: Request,
+    user_ctx: dict[str, Any] = Depends(require_auth),
+) -> dict[str, Any]:
     with db.connection() as conn:
         existing = conn.execute("SELECT id, tag FROM asset_profiles WHERE id = ?", (profile_id,)).fetchone()
     if not existing:
@@ -206,6 +253,15 @@ def import_rpm_packages(profile_id: int, body: RpmImportRequest) -> dict[str, An
 
     count = _replace_profile_packages(profile_id, body.rpm_text, replace_existing=body.replace_existing)
     rescan = rescan_all_articles()
+    record_audit_log(
+        action="asset.import_packages",
+        resource_type="asset",
+        resource_id=profile_id,
+        resource_name=existing["tag"],
+        user_ctx=user_ctx,
+        request=request,
+        details={"package_count": count, "replace_existing": body.replace_existing},
+    )
     return {"ok": True, "profile_id": profile_id, "tag": existing["tag"], "package_count": count, "rescan": rescan}
 
 
@@ -249,8 +305,20 @@ def list_profile_packages(
 
 
 @router.post("/rescan")
-def rescan_articles_endpoint() -> dict[str, Any]:
-    return {"ok": True, **rescan_all_articles()}
+def rescan_articles_endpoint(
+    request: Request,
+    user_ctx: dict[str, Any] = Depends(require_auth),
+) -> dict[str, Any]:
+    res = rescan_all_articles()
+    record_audit_log(
+        action="asset.rescan",
+        resource_type="asset",
+        resource_name="전체 공지 자산 영향 재스캔",
+        user_ctx=user_ctx,
+        request=request,
+        details=res,
+    )
+    return {"ok": True, **res}
 
 
 @router.get("/export/all")
@@ -313,8 +381,10 @@ def export_all_assets(format: str = Query(default="json", pattern="^(json|csv)$"
 
 @router.post("/import/all")
 async def import_all_assets(
+    request: Request,
     file: UploadFile = File(...),
     mode: str = Form(default="merge"),
+    user_ctx: dict[str, Any] = Depends(require_auth),
 ) -> dict[str, Any]:
     """Import asset profiles from a JSON file exported by /api/assets/export/all or /{id}/export?format=json."""
     if mode not in {"merge", "replace"}:
@@ -412,6 +482,14 @@ async def import_all_assets(
             imported_packages += len(parsed)
 
     rescan = rescan_all_articles()
+    record_audit_log(
+        action="asset.import_all",
+        resource_type="asset",
+        resource_name=file.filename or "assets.json",
+        user_ctx=user_ctx,
+        request=request,
+        details={"mode": mode, "imported_profiles": imported_profiles, "imported_packages": imported_packages},
+    )
     return {
         "ok": True,
         "mode": mode,

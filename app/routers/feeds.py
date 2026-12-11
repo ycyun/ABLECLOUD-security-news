@@ -2,11 +2,12 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field
 
 from app.database import db, utc_now_iso
 from app.security import require_auth, validate_http_url
+from app.services.activity_logger import get_actor_name, record_audit_log
 from app.services.rss_fetcher import sync_all_enabled_feeds, sync_single_feed
 
 router = APIRouter(prefix="/api/feeds", tags=["feeds"], dependencies=[Depends(require_auth)])
@@ -46,7 +47,11 @@ def list_feeds() -> list[dict[str, Any]]:
 
 
 @router.post("", status_code=status.HTTP_201_CREATED)
-def create_feed(body: FeedCreate) -> dict[str, Any]:
+def create_feed(
+    body: FeedCreate,
+    request: Request,
+    user_ctx: dict[str, Any] = Depends(require_auth),
+) -> dict[str, Any]:
     try:
         url = validate_http_url(body.url)
     except ValueError as exc:
@@ -70,11 +75,25 @@ def create_feed(body: FeedCreate) -> dict[str, Any]:
     d["enabled"] = bool(d["enabled"])
     d["initialized"] = bool(d["initialized"])
     d["article_count"] = 0
+    record_audit_log(
+        action="feed.create",
+        resource_type="feed",
+        resource_id=d["id"],
+        resource_name=d["name"],
+        user_ctx=user_ctx,
+        request=request,
+        details={"source_group": d["source_group"], "url": d["url"], "enabled": d["enabled"]},
+    )
     return d
 
 
 @router.put("/{feed_id}")
-def update_feed(feed_id: int, body: FeedUpdate) -> dict[str, Any]:
+def update_feed(
+    feed_id: int,
+    body: FeedUpdate,
+    request: Request,
+    user_ctx: dict[str, Any] = Depends(require_auth),
+) -> dict[str, Any]:
     with db.connection() as conn:
         existing = conn.execute("SELECT * FROM feeds WHERE id = ?", (feed_id,)).fetchone()
         if not existing:
@@ -99,33 +118,90 @@ def update_feed(feed_id: int, body: FeedUpdate) -> dict[str, Any]:
     d = dict(row)
     d["enabled"] = bool(d["enabled"])
     d["initialized"] = bool(d["initialized"])
+    record_audit_log(
+        action="feed.update",
+        resource_type="feed",
+        resource_id=feed_id,
+        resource_name=d["name"],
+        user_ctx=user_ctx,
+        request=request,
+        details={"source_group": d["source_group"], "enabled": d["enabled"]},
+    )
     return d
 
 
 @router.delete("/{feed_id}")
-def delete_feed(feed_id: int) -> dict[str, Any]:
+def delete_feed(
+    feed_id: int,
+    request: Request,
+    user_ctx: dict[str, Any] = Depends(require_auth),
+) -> dict[str, Any]:
     with db.connection() as conn:
+        existing = conn.execute("SELECT name, url FROM feeds WHERE id = ?", (feed_id,)).fetchone()
         cur = conn.execute("DELETE FROM feeds WHERE id = ?", (feed_id,))
         if cur.rowcount == 0:
             raise HTTPException(status_code=404, detail="피드를 찾을 수 없습니다.")
+    record_audit_log(
+        action="feed.delete",
+        resource_type="feed",
+        resource_id=feed_id,
+        resource_name=existing["name"] if existing else f"feed#{feed_id}",
+        user_ctx=user_ctx,
+        request=request,
+        details={"url": existing["url"] if existing else ""},
+    )
     return {"ok": True}
 
 
 @router.post("/sync")
-async def sync_all_feeds() -> dict[str, Any]:
-    results = await sync_all_enabled_feeds(notify=True)
+async def sync_all_feeds(
+    request: Request,
+    user_ctx: dict[str, Any] = Depends(require_auth),
+) -> dict[str, Any]:
+    actor = get_actor_name(user_ctx, default="anonymous")
+    results = await sync_all_enabled_feeds(notify=True, trigger_type="manual_all", actor=actor)
+    new_articles = sum(r.get("new_articles", 0) for r in results)
+    dispatched = sum(r.get("dispatched", 0) for r in results)
+    record_audit_log(
+        action="feed.sync_all",
+        resource_type="feed",
+        resource_name="전체 활성 RSS 피드",
+        user_ctx=user_ctx,
+        request=request,
+        details={"synced_feeds": len(results), "new_articles": new_articles, "dispatched": dispatched},
+    )
     return {
         "ok": True,
         "synced_feeds": len(results),
-        "new_articles": sum(r.get("new_articles", 0) for r in results),
-        "dispatched": sum(r.get("dispatched", 0) for r in results),
+        "new_articles": new_articles,
+        "dispatched": dispatched,
         "results": results,
     }
 
 
 @router.post("/{feed_id}/sync")
-async def sync_one_feed(feed_id: int) -> dict[str, Any]:
+async def sync_one_feed(
+    feed_id: int,
+    request: Request,
+    user_ctx: dict[str, Any] = Depends(require_auth),
+) -> dict[str, Any]:
+    actor = get_actor_name(user_ctx, default="anonymous")
     try:
-        return await sync_single_feed(feed_id, notify=True)
+        res = await sync_single_feed(feed_id, notify=True, trigger_type="manual_single", actor=actor)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    record_audit_log(
+        action="feed.sync",
+        resource_type="feed",
+        resource_id=feed_id,
+        resource_name=res.get("feed_name", f"feed#{feed_id}"),
+        user_ctx=user_ctx,
+        request=request,
+        status="success" if res.get("status") == "ok" else "failed",
+        details={
+            "new_articles": res.get("new_articles", 0),
+            "dispatched": res.get("dispatched", 0),
+            "error": res.get("error", ""),
+        },
+    )
+    return res
