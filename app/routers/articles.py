@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -31,13 +31,26 @@ def _hydrate_article(row: Any) -> dict[str, Any]:
 
 
 @router.get("/stats")
-def get_dashboard_stats() -> dict[str, Any]:
-    today_prefix = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+def get_dashboard_stats(
+    tz_offset: int | None = Query(default=None, ge=-840, le=840),
+) -> dict[str, Any]:
+    if tz_offset is not None:
+        user_tz = timezone(timedelta(minutes=-tz_offset))
+    else:
+        user_tz = datetime.now().astimezone().tzinfo or timezone.utc
+    now_local = datetime.now(user_tz)
+    start_local = now_local.replace(hour=0, minute=0, second=0, microsecond=0)
+    start_utc = start_local.astimezone(timezone.utc).isoformat()
+    end_utc = (start_local + timedelta(days=1)).astimezone(timezone.utc).isoformat()
     with db.connection() as conn:
         total_articles = conn.execute("SELECT COUNT(*) AS c FROM articles").fetchone()["c"]
         today_articles = conn.execute(
-            "SELECT COUNT(*) AS c FROM articles WHERE fetched_at LIKE ? OR published_at LIKE ?",
-            (f"{today_prefix}%", f"{today_prefix}%"),
+            """
+            SELECT COUNT(*) AS c FROM articles
+            WHERE (fetched_at >= ? AND fetched_at < ?)
+               OR (published_at >= ? AND published_at < ?)
+            """,
+            (start_utc, end_utc, start_utc, end_utc),
         ).fetchone()["c"]
         urgent_articles = conn.execute("SELECT COUNT(*) AS c FROM articles WHERE is_urgent = 1").fetchone()["c"]
         asset_impacted = conn.execute(

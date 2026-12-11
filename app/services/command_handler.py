@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import datetime, timezone
 from typing import Any
 
 from app.database import db
@@ -297,6 +298,22 @@ async def _cmd_cve(raw_cve: str, fmt: str) -> str:
     return "\n".join(lines)
 
 
+def _format_local_datetime(iso_str: str | None) -> str:
+    if not iso_str or iso_str == "없음":
+        return "없음"
+    raw = iso_str.strip()
+    try:
+        normalized = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+        dt = datetime.fromisoformat(normalized)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        local_dt = dt.astimezone()
+        tz_name = local_dt.tzname() or ""
+        return f"{local_dt.strftime('%Y-%m-%d %H:%M:%S')} {tz_name}".strip()
+    except Exception:
+        return raw[:19].replace("T", " ")
+
+
 def _cmd_status(fmt: str) -> str:
     with db.connection() as conn:
         feed_active = conn.execute("SELECT COUNT(*) AS c FROM feeds WHERE enabled = 1").fetchone()["c"]
@@ -311,5 +328,5 @@ def _cmd_status(fmt: str) -> str:
         f"• 누적 보안 공지: {art_total}건 (긴급 {urgent_total}건)\n"
         f"• 등록 자산 태그: {asset_profiles}개\n"
         f"• 활성 알림 채널: {ch_active}개\n"
-        f"• 마지막 동기화: {last_sync[:19].replace('T', ' ')}"
+        f"• 마지막 동기화: {_format_local_datetime(last_sync)}"
     )
