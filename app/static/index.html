@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>VulnWatch — 보호나라 · KISA 보안 취약점 알림 봇 & 대시보드</title>
-  <link rel="stylesheet" href="/static/css/styles.css?v=20261211c" />
+  <link rel="stylesheet" href="/static/css/styles.css?v=20261212a" />
 </head>
 <body>
   <!-- Auth Overlay (Setup / Login) -->
@@ -70,7 +70,7 @@
         </a>
         <a class="nav-item" href="/logs" data-tab="logs">
           <span class="nav-icon">📋</span>
-          <span>발송 이력 로그</span>
+          <span>통합 로그 센터</span>
         </a>
         <a class="nav-item" href="/admin" data-tab="settings">
           <span class="nav-icon">⚙️</span>
@@ -299,7 +299,7 @@
           <div class="card info-banner">
             <div>
               <strong>💡 Synology Chat 양방향 명령어 (Outgoing Webhook) 콜백 URL</strong>
-              <p class="muted small">시놀로지 챗 통합 설정에서 Outgoing Webhook URL을 아래 주소로 등록하고, 발급된 토큰을 Synology 채널 설정에 입력하면 채팅방에서 <code>/latest</code>, <code>/cve CVE-2024-3094</code>, <code>/asset v4.0.1-ccvm</code> 등을 바로 사용할 수 있습니다.</p>
+              <p class="muted small">시놀로지 챗 통합 설정에서 Outgoing Webhook URL을 아래 주소로 등록하고, 트리거 단어를 <code>!</code> (또는 <code>!latest</code>, <code>!cve</code>, <code>!asset</code> 등)로 지정한 뒤 발급된 토큰을 Synology 채널 설정에 입력하세요. 시놀로지에서는 <code>/</code> 대신 <code>!</code> 명령어(<code>!latest</code>, <code>!urgent</code>, <code>!search 키워드</code>, <code>!cve CVE-2024-3094</code>, <code>!asset v4.0.1-ccvm</code>, <code>!status</code>, <code>!help</code>)를 사용합니다.</p>
             </div>
             <div class="copy-box">
               <code id="synology-callback-url"></code>
@@ -319,30 +319,65 @@
           </div>
         </section>
 
-        <!-- TAB 6: DELIVERY LOGS -->
+        <!-- TAB 6: UNIFIED LOGS CENTER -->
         <section id="tab-logs" class="tab-panel">
+          <div class="log-kpi-grid" id="log-summary-grid">
+            <button type="button" class="kpi-card log-kpi-card active" data-log-tab="delivery">
+              <div class="kpi-label">📨 발송 이력</div>
+              <div id="log-kpi-delivery" class="kpi-value">0</div>
+              <div id="log-kpi-delivery-sub" class="kpi-sub">실패 0건</div>
+            </button>
+            <button type="button" class="kpi-card log-kpi-card" data-log-tab="sync">
+              <div class="kpi-label">🔄 동기화 · 수집</div>
+              <div id="log-kpi-sync" class="kpi-value">0</div>
+              <div id="log-kpi-sync-sub" class="kpi-sub">오류 0건</div>
+            </button>
+            <button type="button" class="kpi-card log-kpi-card" data-log-tab="auth">
+              <div class="kpi-label">🔐 로그인 · 인증</div>
+              <div id="log-kpi-auth" class="kpi-value">0</div>
+              <div id="log-kpi-auth-sub" class="kpi-sub">실패 0건</div>
+            </button>
+            <button type="button" class="kpi-card log-kpi-card" data-log-tab="audit">
+              <div class="kpi-label">🧾 감사 (Audit)</div>
+              <div id="log-kpi-audit" class="kpi-value">0</div>
+              <div id="log-kpi-audit-sub" class="kpi-sub">실패 0건</div>
+            </button>
+            <button type="button" class="kpi-card log-kpi-card" data-log-tab="bot_commands">
+              <div class="kpi-label">🤖 봇 명령어</div>
+              <div id="log-kpi-bot" class="kpi-value">0</div>
+              <div id="log-kpi-bot-sub" class="kpi-sub">거부/오류 0건</div>
+            </button>
+          </div>
+
           <div class="card">
             <div class="card-header-row">
               <div>
-                <h3>📋 알림 발송 이력 & 오류 로그</h3>
-                <p class="muted small">각 메신저 채널로 전송된 성공/실패 기록을 확인하고 실패 항목을 재전송합니다.</p>
+                <h3 id="log-section-title">📨 알림 발송 이력 & 오류 로그</h3>
+                <p id="log-section-desc" class="muted small">각 메신저 채널로 전송된 성공/실패 기록을 확인하고 실패 항목을 재전송합니다.</p>
               </div>
               <div class="inline-actions">
-                <select id="log-status-filter" class="select-input">
-                  <option value="">전체 상태</option>
-                  <option value="sent">성공</option>
-                  <option value="failed">실패</option>
-                </select>
-                <select id="log-platform-filter" class="select-input">
-                  <option value="">전체 플랫폼</option>
-                  <option value="telegram">Telegram</option>
-                  <option value="discord">Discord</option>
-                  <option value="synology">Synology Chat</option>
-                </select>
+                <a id="export-logs-csv-btn" class="btn btn-secondary btn-sm" href="/api/logs/export?category=delivery&format=csv" download>⬇ CSV</a>
+                <a id="export-logs-json-btn" class="btn btn-secondary btn-sm" href="/api/logs/export?category=delivery&format=json" download>⬇ JSON</a>
                 <button id="refresh-logs-btn" class="btn btn-secondary btn-sm">새로고침</button>
-                <button id="clear-logs-btn" class="btn btn-danger-ghost btn-sm">로그 비우기</button>
+                <button id="clear-logs-btn" class="btn btn-danger-ghost btn-sm">현재 로그 비우기</button>
               </div>
             </div>
+
+            <div class="log-toolbar">
+              <div class="filter-pills" id="log-subtab-pills">
+                <button type="button" class="pill active" data-log-tab="delivery">📨 발송 이력</button>
+                <button type="button" class="pill" data-log-tab="sync">🔄 동기화 · 수집</button>
+                <button type="button" class="pill" data-log-tab="auth">🔐 로그인 · 인증</button>
+                <button type="button" class="pill" data-log-tab="audit">🧾 감사 (Audit)</button>
+                <button type="button" class="pill" data-log-tab="bot_commands">🤖 봇 명령어</button>
+              </div>
+              <div class="toolbar-controls">
+                <select id="log-status-filter" class="select-input"></select>
+                <select id="log-secondary-filter" class="select-input"></select>
+                <input id="log-search-input" type="search" class="search-input" placeholder="검색어 입력..." />
+              </div>
+            </div>
+
             <div id="logs-table-wrap" class="table-wrap"></div>
           </div>
         </section>
@@ -867,6 +902,6 @@ nginx:1.27.3</pre>
   </div>
 
   <div id="toast-container" class="toast-container"></div>
-  <script src="/static/js/app.js?v=20261211c"></script>
+  <script src="/static/js/app.js?v=20261212a"></script>
 </body>
 </html>

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Cookie, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Cookie, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel, Field
 
 from app.database import db
@@ -14,6 +14,7 @@ from app.security import (
     verify_password,
     verify_session_token,
 )
+from app.services.activity_logger import record_auth_log
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
@@ -54,37 +55,104 @@ def auth_status(vw_session: str | None = Cookie(default=None, alias=SESSION_COOK
 
 
 @router.post("/setup")
-def setup_admin(body: AuthCredentials, response: Response) -> dict[str, Any]:
+def setup_admin(body: AuthCredentials, request: Request, response: Response) -> dict[str, Any]:
     if db.has_any_user():
+        record_auth_log(
+            event_type="setup",
+            username=body.username.strip(),
+            status="failed",
+            request=request,
+            detail="관리자 계정이 이미 설정되어 있습니다.",
+        )
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="관리자 계정이 이미 설정되어 있습니다.")
     user = db.create_user(body.username, body.password)
     token = create_session_token(user["id"], user["username"])
     _set_session_cookie(response, token)
+    record_auth_log(
+        event_type="setup",
+        username=user["username"],
+        status="success",
+        request=request,
+        detail="최초 관리자 계정 설정 완료",
+    )
     return {"ok": True, "username": user["username"]}
 
 
 @router.post("/login")
-def login(body: AuthCredentials, response: Response) -> dict[str, Any]:
-    user = db.get_user_by_username(body.username.strip())
+def login(body: AuthCredentials, request: Request, response: Response) -> dict[str, Any]:
+    username = body.username.strip()
+    user = db.get_user_by_username(username)
     if not user or not verify_password(body.password, user["password_hash"], user["salt"]):
+        record_auth_log(
+            event_type="login",
+            username=username,
+            status="failed",
+            request=request,
+            detail="아이디 또는 비밀번호 불일치",
+        )
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="아이디 또는 비밀번호가 올바르지 않습니다.")
     token = create_session_token(user["id"], user["username"])
     _set_session_cookie(response, token)
+    record_auth_log(
+        event_type="login",
+        username=user["username"],
+        status="success",
+        request=request,
+        detail="로그인 성공",
+    )
     return {"ok": True, "username": user["username"]}
 
 
 @router.post("/logout")
-def logout(response: Response) -> dict[str, Any]:
+def logout(
+    request: Request,
+    response: Response,
+    vw_session: str | None = Cookie(default=None, alias=SESSION_COOKIE_NAME),
+) -> dict[str, Any]:
+    payload = verify_session_token(vw_session) if vw_session else None
+    username = payload["u"] if payload else "anonymous"
     response.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
+    record_auth_log(
+        event_type="logout",
+        username=username,
+        status="success",
+        request=request,
+        detail="로그아웃",
+    )
     return {"ok": True}
 
 
 @router.post("/change-password")
-def change_password(body: ChangePasswordRequest, user_ctx: dict[str, Any] = Depends(require_auth)) -> dict[str, Any]:
+def change_password(
+    body: ChangePasswordRequest,
+    request: Request,
+    user_ctx: dict[str, Any] = Depends(require_auth),
+) -> dict[str, Any]:
     if not user_ctx.get("uid"):
+        record_auth_log(
+            event_type="change_password",
+            username=str(user_ctx.get("u") or "anonymous"),
+            status="failed",
+            request=request,
+            detail="로그인된 계정이 없습니다.",
+        )
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="로그인된 계정이 없습니다.")
     user = db.get_user_by_id(int(user_ctx["uid"]))
     if not user or not verify_password(body.current_password, user["password_hash"], user["salt"]):
+        record_auth_log(
+            event_type="change_password",
+            username=user["username"] if user else str(user_ctx.get("u") or ""),
+            status="failed",
+            request=request,
+            detail="현재 비밀번호 불일치",
+        )
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="현재 비밀번호가 일치하지 않습니다.")
     db.update_user_password(user["id"], body.new_password)
+    record_auth_log(
+        event_type="change_password",
+        username=user["username"],
+        status="success",
+        request=request,
+        detail="관리자 비밀번호 변경 완료",
+    )
     return {"ok": True}

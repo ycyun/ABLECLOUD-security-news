@@ -11,8 +11,9 @@ import httpx
 
 from app.database import db
 from app.security import escape_html
+from app.services.activity_logger import record_bot_command_log
 from app.services.asset_matcher import format_asset_impact_report, format_asset_impact_summary
-from app.services.command_handler import handle_bot_command
+from app.services.command_handler import extract_bot_command_name, handle_bot_command
 from app.services.delivery_policy import build_retry_schedule, parse_retry_after_header
 
 logger = logging.getLogger(__name__)
@@ -273,16 +274,47 @@ class TelegramPollingManager:
                             if not text or chat_id is None:
                                 continue
                             if text.startswith("/") or text.upper().startswith("CVE-"):
-                                reply = await handle_bot_command(text, fmt="telegram")
-                                await client.post(
-                                    f"{base_url}/sendMessage",
-                                    json={
-                                        "chat_id": chat_id,
-                                        "text": reply[:4096],
-                                        "parse_mode": "HTML",
-                                        "disable_web_page_preview": True,
-                                    },
+                                started = time.perf_counter()
+                                from_user = msg.get("from") or {}
+                                sender_name = (
+                                    from_user.get("username")
+                                    or from_user.get("first_name")
+                                    or str(from_user.get("id") or "")
                                 )
+                                cmd_name = extract_bot_command_name(text)
+                                try:
+                                    reply = await handle_bot_command(text, fmt="telegram")
+                                    await client.post(
+                                        f"{base_url}/sendMessage",
+                                        json={
+                                            "chat_id": chat_id,
+                                            "text": reply[:4096],
+                                            "parse_mode": "HTML",
+                                            "disable_web_page_preview": True,
+                                        },
+                                    )
+                                    record_bot_command_log(
+                                        platform="telegram",
+                                        channel_ref=str(chat_id),
+                                        sender=str(sender_name),
+                                        command=cmd_name,
+                                        raw_text=text,
+                                        status="ok",
+                                        response_preview=reply[:300],
+                                        duration_ms=int((time.perf_counter() - started) * 1000),
+                                    )
+                                except Exception as cmd_exc:
+                                    record_bot_command_log(
+                                        platform="telegram",
+                                        channel_ref=str(chat_id),
+                                        sender=str(sender_name),
+                                        command=cmd_name,
+                                        raw_text=text,
+                                        status="error",
+                                        duration_ms=int((time.perf_counter() - started) * 1000),
+                                        error_message=str(cmd_exc)[:400],
+                                    )
+                                    raise
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:

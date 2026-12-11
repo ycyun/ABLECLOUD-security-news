@@ -58,18 +58,62 @@ def _format_article_line(row: dict[str, Any], fmt: str = "plain") -> str:
     return f"{prefix}**[{src}]** {link_part}{asset_badge} `{date_part}`"
 
 
+def command_prefix(fmt: str) -> str:
+    """Return the command prefix for each chat platform ('!' for Discord & Synology, '/' for Telegram)."""
+    return "!" if fmt in {"discord", "synology"} else "/"
+
+
+def _normalize_command_text(raw_text: str) -> str:
+    text = (raw_text or "").strip()
+    if not text:
+        return ""
+    # Strip leading @mention if present
+    text = re.sub(r"^@\S+\s+", "", text).strip()
+    # Normalize "! latest" or "/ latest" into "!latest" / "/latest"
+    text = re.sub(r"^([!/])\s+", r"\1", text)
+    return text
+
+
+def extract_bot_command_name(raw_text: str) -> str:
+    """Return normalized command name for logging (e.g., latest, cve, asset, status, help, unknown)."""
+    text = _normalize_command_text(raw_text)
+    if not text:
+        return "help"
+    parts = text.split(maxsplit=1)
+    cmd_token = parts[0].lower().lstrip("/!")
+    if "@" in cmd_token:
+        cmd_token = cmd_token.split("@", 1)[0]
+    if not cmd_token or cmd_token in {"help", "start", "도움말"}:
+        return "help"
+    if cmd_token in {"latest", "최근", "뉴스"}:
+        return "latest"
+    if cmd_token in {"urgent", "긴급"}:
+        return "urgent"
+    if cmd_token in {"search", "검색", "find"}:
+        return "search"
+    if cmd_token in {"asset", "자산", "tag", "태그"}:
+        return "asset"
+    if cmd_token == "cve":
+        return "cve"
+    if cmd_token in {"status", "상태"}:
+        return "status"
+    if re.fullmatch(r"CVE-\d{4}-\d{4,7}", text, re.IGNORECASE):
+        return "cve"
+    return cmd_token[:32] or "unknown"
+
+
 async def handle_bot_command(raw_text: str, fmt: str = "plain") -> str:
     """Shared interactive bot command handler for Telegram, Discord, and Synology Chat.
 
     Supported commands:
-      /latest [N], /search <keyword>, /cve <CVE-YYYY-NNNN>, /asset <tag>, /urgent, /status, /help
+      Telegram: /latest [N], /search <keyword>, /cve <CVE-YYYY-NNNN>, /asset <tag>, /urgent, /status, /help
+      Discord & Synology Chat: !latest [N], !search <keyword>, !cve <CVE-YYYY-NNNN>, !asset <tag>, !urgent, !status, !help
     """
-    text = (raw_text or "").strip()
+    prefix = command_prefix(fmt)
+    text = _normalize_command_text(raw_text)
     if not text:
         return _help_text(fmt)
 
-    # Strip leading bot mention or Synology trigger prefix if present
-    text = re.sub(r"^@\S+\s+", "", text).strip()
     parts = text.split(maxsplit=1)
     cmd_token = parts[0].lower().lstrip("/!")
     # Strip Telegram @BotName suffix from commands like /latest@MyBot
@@ -77,7 +121,7 @@ async def handle_bot_command(raw_text: str, fmt: str = "plain") -> str:
         cmd_token = cmd_token.split("@", 1)[0]
     arg = parts[1].strip() if len(parts) > 1 else ""
 
-    if cmd_token in {"help", "start", "도움말"}:
+    if not cmd_token or cmd_token in {"help", "start", "도움말"}:
         return _help_text(fmt)
 
     if cmd_token in {"latest", "최근", "뉴스"}:
@@ -91,7 +135,7 @@ async def handle_bot_command(raw_text: str, fmt: str = "plain") -> str:
 
     if cmd_token in {"search", "검색", "find"}:
         if not arg:
-            return "검색할 키워드를 입력하세요. 예: /search Apache"
+            return f"검색할 키워드를 입력하세요. 예: {prefix}search Apache"
         return _cmd_search(arg, fmt)
 
     if cmd_token in {"asset", "자산", "tag", "태그"}:
@@ -99,7 +143,7 @@ async def handle_bot_command(raw_text: str, fmt: str = "plain") -> str:
 
     if cmd_token == "cve":
         if not arg:
-            return "조회할 CVE 번호를 입력하세요. 예: /cve CVE-2024-3094"
+            return f"조회할 CVE 번호를 입력하세요. 예: {prefix}cve CVE-2024-3094"
         return await _cmd_cve(arg, fmt)
 
     if cmd_token in {"status", "상태"}:
@@ -113,7 +157,7 @@ async def handle_bot_command(raw_text: str, fmt: str = "plain") -> str:
 
 
 def _help_text(fmt: str) -> str:
-    prefix = "!" if fmt == "discord" else "/"
+    prefix = command_prefix(fmt)
     return (
         "🛡️ VulnWatch 보안 취약점 봇 명령어 안내\n"
         f"• {prefix}latest [개수] — 최신 보호나라·KNVD·KISA 보안 공지 조회 (기본 5건)\n"
@@ -195,7 +239,7 @@ def _cmd_asset(tag_query: str, fmt: str) -> str:
             ).fetchall()
             if not profiles:
                 return "등록된 자산(rpm -qa) 태그가 없습니다. 웹 대시보드의 '자산/기술스택 관리'에서 추가해 주세요."
-            lines = ["🎯 등록된 자산 태그 목록 (조회: /asset <태그>)"]
+            lines = [f"🎯 등록된 자산 태그 목록 (조회: {command_prefix(fmt)}asset <태그>)"]
             for p in profiles:
                 st = "활성" if p["enabled"] else "비활성"
                 lines.append(f"• {p['tag']} — 패키지 {p['package_count']}개 ({st})")

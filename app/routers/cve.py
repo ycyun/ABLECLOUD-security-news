@@ -2,10 +2,11 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
 from app.security import require_auth
+from app.services.activity_logger import record_audit_log
 from app.services.cve_service import cve_batch_manager, list_detected_cves, lookup_and_summarize_cve
 from app.services.dispatcher import dispatch_cve_report
 
@@ -45,10 +46,14 @@ def get_batch_status() -> dict[str, Any]:
 
 
 @router.post("/batch/cvss")
-async def start_batch_cvss(body: CveBatchRequest | None = None) -> dict[str, Any]:
+async def start_batch_cvss(
+    request: Request,
+    body: CveBatchRequest | None = None,
+    user_ctx: dict[str, Any] = Depends(require_auth),
+) -> dict[str, Any]:
     req = body or CveBatchRequest()
     try:
-        return cve_batch_manager.start(
+        res = cve_batch_manager.start(
             mode="cvss",
             force=req.force,
             limit=req.limit,
@@ -58,13 +63,26 @@ async def start_batch_cvss(body: CveBatchRequest | None = None) -> dict[str, Any
         )
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    record_audit_log(
+        action="cve.batch_cvss",
+        resource_type="cve",
+        resource_name="CVE CVSS 일괄 조회",
+        user_ctx=user_ctx,
+        request=request,
+        details={"force": req.force, "limit": req.limit, "date_from": req.date_from, "date_to": req.date_to},
+    )
+    return res
 
 
 @router.post("/batch/summarize")
-async def start_batch_summarize(body: CveBatchRequest | None = None) -> dict[str, Any]:
+async def start_batch_summarize(
+    request: Request,
+    body: CveBatchRequest | None = None,
+    user_ctx: dict[str, Any] = Depends(require_auth),
+) -> dict[str, Any]:
     req = body or CveBatchRequest()
     try:
-        return cve_batch_manager.start(
+        res = cve_batch_manager.start(
             mode="summarize",
             force=req.force,
             limit=req.limit,
@@ -74,11 +92,31 @@ async def start_batch_summarize(body: CveBatchRequest | None = None) -> dict[str
         )
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    record_audit_log(
+        action="cve.batch_summarize",
+        resource_type="cve",
+        resource_name="CVE 요약 일괄 생성",
+        user_ctx=user_ctx,
+        request=request,
+        details={"force": req.force, "limit": req.limit, "date_from": req.date_from, "date_to": req.date_to},
+    )
+    return res
 
 
 @router.post("/batch/cancel")
-def cancel_batch_job() -> dict[str, Any]:
-    return cve_batch_manager.cancel()
+def cancel_batch_job(
+    request: Request,
+    user_ctx: dict[str, Any] = Depends(require_auth),
+) -> dict[str, Any]:
+    res = cve_batch_manager.cancel()
+    record_audit_log(
+        action="cve.batch_cancel",
+        resource_type="cve",
+        resource_name="CVE 일괄 작업 중지",
+        user_ctx=user_ctx,
+        request=request,
+    )
+    return res
 
 
 @router.get("/{cve_id}")
@@ -92,7 +130,12 @@ async def get_cve_detail(cve_id: str, refresh: bool = Query(default=False)) -> d
 
 
 @router.post("/{cve_id}/dispatch")
-async def share_cve_to_channels(cve_id: str, body: CveDispatchRequest | None = None) -> dict[str, Any]:
+async def share_cve_to_channels(
+    cve_id: str,
+    request: Request,
+    body: CveDispatchRequest | None = None,
+    user_ctx: dict[str, Any] = Depends(require_auth),
+) -> dict[str, Any]:
     try:
         cve_data = await lookup_and_summarize_cve(cve_id, refresh=False)
     except ValueError as exc:
@@ -102,4 +145,16 @@ async def share_cve_to_channels(cve_id: str, body: CveDispatchRequest | None = N
 
     channel_ids = body.channel_ids if body else None
     results = await dispatch_cve_report(cve_data, channel_ids=channel_ids)
+    record_audit_log(
+        action="cve.dispatch",
+        resource_type="cve",
+        resource_id=cve_data["cve_id"],
+        resource_name=cve_data["cve_id"],
+        user_ctx=user_ctx,
+        request=request,
+        details={
+            "sent": sum(1 for r in results if r.get("status") == "sent"),
+            "failed": sum(1 for r in results if r.get("status") == "failed"),
+        },
+    )
     return {"ok": True, "cve_id": cve_data["cve_id"], "results": results}

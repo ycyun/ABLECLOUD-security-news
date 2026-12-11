@@ -14,7 +14,8 @@
 - **3개 메신저 양방향 봇 지원**:
   - **Telegram**: Bot API 푸시 + Long-Polling 양방향 명령어 (`/latest`, `/urgent`, `/search`, `/cve`, `/asset`, `/status`, `/help`)
   - **Discord**: Webhook Embed 푸시 + 선택적 Discord Bot 양방향 명령어 (`!latest`, `!cve`, `!asset` 등)
-  - **Synology Chat**: Incoming Webhook 푸시(자체 서명 SSL 무시 지원) + Outgoing Webhook 엔드포인트(`/api/webhooks/synology`)
+  - **Synology Chat**: Incoming Webhook 푸시(자체 서명 SSL 무시 지원) + Outgoing Webhook 양방향 명령어 (`!latest`, `!urgent`, `!search`, `!cve`, `!asset`, `!status`, `!help`, 콜백 `/api/webhooks/synology`)
+- **통합 로그 센터 (`/logs`)**: 알림 발송 이력, RSS 동기화·수집 로그, 로그인·인증 로그, 감사(Audit) 로그, 봇 명령어·웹훅 수신 로그 조회·필터·검색 및 CSV/JSON 내보내기.
 - **Ollama AI 3줄 요약**: 로컬 Ollama 연동(연결 불가 시 원문 구조화 요약으로 자동 폴백).
 - **관리자 메뉴 (`/admin`) & DB 백업·복원**: scrypt 비밀번호 해싱 + HMAC 서명 `HttpOnly` 세션 쿠키, SQLite WAL-안전 `.db` 백업 내보내기 및 무결성 검증 복원.
 
@@ -91,7 +92,7 @@ docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d
 
 ### 3. Synology Chat
 1. Synology Chat 우측 상단 프로필 > **통합 > 수신 웹후크(Incoming Webhook)** 생성 후 URL 복사.
-2. (양방향 명령어 사용 시) **발신 웹후크(Outgoing Webhook)** 생성 → 발신 URL에 `http://<서버IP>:8000/api/webhooks/synology` 입력 → 발급된 **토큰**을 웹 UI Synology 채널의 *Outgoing Webhook 검증 토큰*에 저장.
+2. (양방향 명령어 `!latest`, `!cve`, `!asset` 사용 시) **발신 웹후크(Outgoing Webhook)** 생성 → 트리거 단어를 `!` (또는 `!latest`, `!cve`, `!asset` 등)로 지정 → 발신 URL에 `http://<서버IP>:8000/api/webhooks/synology` 입력 → 발급된 **토큰**을 웹 UI Synology 채널의 *Outgoing Webhook 검증 토큰*에 저장. (Synology Chat에서는 `/`가 기본 슬래시 명령어로 예약되어 있어 `!` 접두사를 사용합니다.)
 
 ---
 
