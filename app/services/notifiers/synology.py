@@ -1,11 +1,64 @@
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
+import time
+from datetime import datetime, timezone
 from typing import Any
+from urllib.parse import urlsplit
+from weakref import WeakKeyDictionary
 
 import httpx
 
 from app.services.asset_matcher import format_asset_impact_report, format_asset_impact_summary
+
+logger = logging.getLogger(__name__)
+
+# Synology Chat enforces a ~1 req/sec rate limit (code 411: "create post too fast") per host.
+SYNOLOGY_MIN_INTERVAL_SEC = 1.6
+SYNOLOGY_RETRY_DELAYS = (2.0, 4.0, 6.0)
+
+_LOOP_HOST_LOCKS: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, asyncio.Lock]] = WeakKeyDictionary()
+_HOST_LAST_SENT: dict[str, float] = {}
+
+
+def _get_host_key(url: str) -> str:
+    parsed = urlsplit(url)
+    return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}" if parsed.netloc else url
+
+
+def _get_host_lock(host_key: str) -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    locks = _LOOP_HOST_LOCKS.setdefault(loop, {})
+    lock = locks.get(host_key)
+    if lock is None:
+        lock = asyncio.Lock()
+        locks[host_key] = lock
+    return lock
+
+
+def _is_synology_rate_limit_error(err: Any) -> bool:
+    if isinstance(err, dict):
+        if str(err.get("code")) == "411":
+            return True
+        msg = str(err.get("errors") or err.get("message") or "").lower()
+        return "too fast" in msg or "rate" in msg
+    return "411" in str(err) or "too fast" in str(err).lower()
+
+
+def _format_local_pub(iso_str: str | None) -> str:
+    raw = (iso_str or "").strip()
+    if not raw:
+        return ""
+    try:
+        normalized = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+        dt = datetime.fromisoformat(normalized)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone().strftime("%Y-%m-%d %H:%M")
+    except Exception:
+        return raw[:16].replace("T", " ")
 
 
 def build_synology_article_text(article: dict[str, Any]) -> str:
@@ -18,7 +71,7 @@ def build_synology_article_text(article: dict[str, Any]) -> str:
     src = article.get("source_group") or article.get("feed_name") or "보안 공지"
     title = article.get("title") or ""
     link = article.get("link") or ""
-    pub = (article.get("published_at") or "")[:16].replace("T", " ")
+    pub = _format_local_pub(article.get("published_at"))
 
     lines = [f"{prefix} [{src}] {title}"]
     if asset_report:
@@ -82,23 +135,64 @@ def build_synology_cve_text(cve_data: dict[str, Any]) -> str:
 
 
 async def send_synology_webhook(webhook_url: str, text: str, verify_ssl: bool = False) -> None:
-    """Send a message to Synology Chat Incoming Webhook as form-urlencoded `payload=<JSON>`."""
+    """Send a message to Synology Chat Incoming Webhook as form-urlencoded `payload=<JSON>`.
+
+    Serializes requests per Synology host with a minimum interval and retries automatically
+    on Synology Chat rate-limit error `code: 411 ("create post too fast")`.
+    """
     url = (webhook_url or "").strip()
     if not url:
         raise ValueError("Synology Chat Incoming Webhook URL을 입력해야 합니다.")
 
     payload_json = json.dumps({"text": text[:4000]}, ensure_ascii=False)
-    async with httpx.AsyncClient(timeout=15.0, verify=verify_ssl) as client:
-        resp = await client.post(
-            url,
-            data={"payload": payload_json},
-            headers={"Content-Type": "application/x-www-form-urlencoded"},
-        )
-        if resp.status_code != 200:
-            raise RuntimeError(f"Synology Chat 전송 실패 (HTTP {resp.status_code}): {resp.text[:200]}")
-        try:
-            body = resp.json()
-            if isinstance(body, dict) and body.get("success") is False:
-                raise RuntimeError(f"Synology Chat API 오류: {body.get('error')}")
-        except ValueError:
-            pass
+    host_key = _get_host_key(url)
+    lock = _get_host_lock(host_key)
+
+    async with lock:
+        max_attempts = 1 + len(SYNOLOGY_RETRY_DELAYS)
+        async with httpx.AsyncClient(timeout=15.0, verify=verify_ssl) as client:
+            for attempt in range(max_attempts):
+                if SYNOLOGY_MIN_INTERVAL_SEC > 0:
+                    last_sent = _HOST_LAST_SENT.get(host_key)
+                    if last_sent is not None:
+                        wait_sec = SYNOLOGY_MIN_INTERVAL_SEC - (time.monotonic() - last_sent)
+                        if wait_sec > 0:
+                            await asyncio.sleep(wait_sec)
+
+                resp = await client.post(
+                    url,
+                    data={"payload": payload_json},
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                )
+                _HOST_LAST_SENT[host_key] = time.monotonic()
+
+                if resp.status_code == 429 and attempt < len(SYNOLOGY_RETRY_DELAYS):
+                    delay = SYNOLOGY_RETRY_DELAYS[attempt]
+                    logger.warning("Synology Chat HTTP 429 for %s; retrying in %.1fs", host_key, delay)
+                    await asyncio.sleep(delay)
+                    continue
+
+                if resp.status_code != 200:
+                    raise RuntimeError(f"Synology Chat 전송 실패 (HTTP {resp.status_code}): {resp.text[:200]}")
+
+                try:
+                    body = resp.json()
+                except ValueError:
+                    return
+
+                if isinstance(body, dict) and body.get("success") is False:
+                    err = body.get("error")
+                    if _is_synology_rate_limit_error(err) and attempt < len(SYNOLOGY_RETRY_DELAYS):
+                        delay = SYNOLOGY_RETRY_DELAYS[attempt]
+                        logger.warning(
+                            "Synology Chat rate limit (%s) for %s; retrying (%d/%d) in %.1fs",
+                            err,
+                            host_key,
+                            attempt + 1,
+                            len(SYNOLOGY_RETRY_DELAYS),
+                            delay,
+                        )
+                        await asyncio.sleep(delay)
+                        continue
+                    raise RuntimeError(f"Synology Chat API 오류: {err}")
+                return
