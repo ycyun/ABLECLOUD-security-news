@@ -267,6 +267,14 @@ class Database:
                 "skip_initial_sync_notifications": "true",
                 "auto_cve_enrich": "true",
                 "auto_cve_max_per_article": "5",
+                "channel_delivery_defaults": json.dumps(
+                    {
+                        "synology": {"send_interval_sec": 2.5, "retry_delay_sec": 3.0, "max_retries": 3},
+                        "telegram": {"send_interval_sec": 0.5, "retry_delay_sec": 2.0, "max_retries": 2},
+                        "discord": {"send_interval_sec": 1.0, "retry_delay_sec": 2.0, "max_retries": 2},
+                    },
+                    ensure_ascii=False,
+                ),
             }
             for k, v in defaults.items():
                 conn.execute(

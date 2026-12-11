@@ -11,6 +11,7 @@ from pydantic import BaseModel
 
 from app.database import db
 from app.security import is_masked_placeholder, mask_secret, require_auth
+from app.services.delivery_policy import get_platform_delivery_defaults, save_platform_delivery_defaults
 from app.services.summarizer import list_ollama_models
 
 router = APIRouter(prefix="/api/settings", tags=["settings"], dependencies=[Depends(require_auth)])
@@ -31,6 +32,7 @@ class SettingsUpdate(BaseModel):
     skip_initial_sync_notifications: bool | None = None
     auto_cve_enrich: bool | None = None
     auto_cve_max_per_article: int | None = None
+    channel_delivery_defaults: dict[str, dict[str, Any]] | None = None
 
 
 @router.get("")
@@ -51,6 +53,7 @@ def get_settings() -> dict[str, Any]:
         "skip_initial_sync_notifications": raw.get("skip_initial_sync_notifications", "true").lower() == "true",
         "auto_cve_enrich": raw.get("auto_cve_enrich", "true").lower() == "true",
         "auto_cve_max_per_article": int(raw.get("auto_cve_max_per_article", "5")),
+        "channel_delivery_defaults": get_platform_delivery_defaults(),
     }
 
 
@@ -82,6 +85,12 @@ def update_settings(body: SettingsUpdate) -> dict[str, Any]:
         updates["auto_cve_max_per_article"] = str(max(1, min(20, int(body.auto_cve_max_per_article))))
     if body.nvd_api_key is not None and not is_masked_placeholder(body.nvd_api_key):
         updates["nvd_api_key"] = body.nvd_api_key.strip()
+
+    if body.channel_delivery_defaults is not None:
+        try:
+            save_platform_delivery_defaults(body.channel_delivery_defaults)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     if updates:
         db.set_settings(updates)

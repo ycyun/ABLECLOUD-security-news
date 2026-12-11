@@ -8,6 +8,13 @@ from pydantic import BaseModel, Field
 
 from app.database import db, utc_now_iso
 from app.security import is_masked_placeholder, mask_secret, require_auth, validate_http_url
+from app.services.delivery_policy import (
+    DELIVERY_OVERRIDE_KEYS,
+    extract_channel_delivery_override,
+    get_platform_delivery_defaults,
+    normalize_optional_override_value,
+    resolve_channel_delivery_policy,
+)
 from app.services.dispatcher import get_all_channels, get_channel_by_id, send_article_to_channel, send_test_notification
 from app.services.notifiers.discord_bot import discord_bot_manager
 from app.services.notifiers.telegram import telegram_poller
@@ -30,7 +37,16 @@ class ChannelPayload(BaseModel):
     notify_asset_only: bool = False
 
 
-def _sanitize_channel_for_ui(ch: dict[str, Any]) -> dict[str, Any]:
+class ChannelDeliveryPolicyPayload(BaseModel):
+    send_interval_sec: float | None = None
+    retry_delay_sec: float | None = None
+    max_retries: int | None = None
+
+
+def _sanitize_channel_for_ui(
+    ch: dict[str, Any],
+    platform_defaults: dict[str, dict[str, float | int]] | None = None,
+) -> dict[str, Any]:
     cfg = dict(ch.get("config") or {})
     masked_cfg: dict[str, Any] = {}
     for k, v in cfg.items():
@@ -45,6 +61,8 @@ def _sanitize_channel_for_ui(ch: dict[str, Any]) -> dict[str, Any]:
         "name": ch["name"],
         "enabled": ch["enabled"],
         "config": masked_cfg,
+        "delivery_policy": extract_channel_delivery_override(cfg),
+        "effective_delivery_policy": resolve_channel_delivery_policy(ch, platform_defaults=platform_defaults),
         "include_keywords": ch.get("include_keywords", ""),
         "exclude_keywords": ch.get("exclude_keywords", ""),
         "feed_ids": ch.get("feed_ids", []),
@@ -59,6 +77,13 @@ def _merge_config(existing_cfg: dict[str, Any], incoming_cfg: dict[str, Any], pl
     merged = dict(existing_cfg)
     for k, v in incoming_cfg.items():
         if k.endswith("_set"):
+            continue
+        if k in DELIVERY_OVERRIDE_KEYS:
+            normalized = normalize_optional_override_value(k, v)
+            if normalized is None:
+                merged.pop(k, None)
+            else:
+                merged[k] = normalized
             continue
         if k in SECRET_CONFIG_KEYS:
             if isinstance(v, str) and (not v.strip() or is_masked_placeholder(v)):
@@ -81,7 +106,11 @@ async def _reload_workers() -> None:
 
 @router.get("/channels")
 def list_channels() -> list[dict[str, Any]]:
-    return [_sanitize_channel_for_ui(c) for c in get_all_channels(enabled_only=False)]
+    platform_defaults = get_platform_delivery_defaults()
+    return [
+        _sanitize_channel_for_ui(c, platform_defaults=platform_defaults)
+        for c in get_all_channels(enabled_only=False)
+    ]
 
 
 @router.post("/channels", status_code=status.HTTP_201_CREATED)
@@ -163,6 +192,34 @@ async def update_channel(channel_id: int, body: ChannelPayload) -> dict[str, Any
         )
 
     await _reload_workers()
+    updated = get_channel_by_id(channel_id)
+    assert updated is not None
+    return _sanitize_channel_for_ui(updated)
+
+
+@router.patch("/channels/{channel_id}/delivery-policy")
+def update_channel_delivery_policy(channel_id: int, body: ChannelDeliveryPolicyPayload) -> dict[str, Any]:
+    existing = get_channel_by_id(channel_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail="채널을 찾을 수 없습니다.")
+
+    patch = {
+        "send_interval_sec": body.send_interval_sec,
+        "retry_delay_sec": body.retry_delay_sec,
+        "max_retries": body.max_retries,
+    }
+    try:
+        cfg = _merge_config(existing["config"], patch, existing["platform"])
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    now = utc_now_iso()
+    with db.connection() as conn:
+        conn.execute(
+            "UPDATE channels SET config_json = ?, updated_at = ? WHERE id = ?",
+            (json.dumps(cfg, ensure_ascii=False), now, channel_id),
+        )
+
     updated = get_channel_by_id(channel_id)
     assert updated is not None
     return _sanitize_channel_for_ui(updated)

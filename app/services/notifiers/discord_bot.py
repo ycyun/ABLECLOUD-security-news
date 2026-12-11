@@ -2,15 +2,31 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from typing import Any
+from weakref import WeakKeyDictionary
 
 import httpx
 
 from app.database import db
 from app.services.asset_matcher import format_asset_impact_report, format_asset_impact_summary
 from app.services.command_handler import handle_bot_command
+from app.services.delivery_policy import build_retry_schedule, parse_retry_after_header
 
 logger = logging.getLogger(__name__)
+
+_LOOP_WEBHOOK_LOCKS: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, asyncio.Lock]] = WeakKeyDictionary()
+_WEBHOOK_LAST_SENT: dict[str, float] = {}
+
+
+def _get_webhook_lock(url_key: str) -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    locks = _LOOP_WEBHOOK_LOCKS.setdefault(loop, {})
+    lock = locks.get(url_key)
+    if lock is None:
+        lock = asyncio.Lock()
+        locks[url_key] = lock
+    return lock
 
 
 def build_discord_article_payload(article: dict[str, Any]) -> dict[str, Any]:
@@ -121,14 +137,77 @@ def build_discord_cve_payload(cve_data: dict[str, Any]) -> dict[str, Any]:
     return {"username": "VulnWatch 보안봇", "embeds": [embed]}
 
 
-async def send_discord_webhook(webhook_url: str, payload: dict[str, Any]) -> None:
+async def send_discord_webhook(
+    webhook_url: str,
+    payload: dict[str, Any],
+    *,
+    send_interval_sec: float = 0.0,
+    retry_delay_sec: float = 2.0,
+    max_retries: int = 0,
+) -> None:
     url = (webhook_url or "").strip()
     if not url:
         raise ValueError("Discord Webhook URL을 입력해야 합니다.")
-    async with httpx.AsyncClient(timeout=15.0) as client:
-        resp = await client.post(url, json=payload)
-        if resp.status_code not in {200, 204}:
-            raise RuntimeError(f"Discord Webhook 전송 실패 (HTTP {resp.status_code}): {resp.text[:200]}")
+
+    min_interval = max(0.0, float(send_interval_sec or 0.0))
+    retry_delays = build_retry_schedule(retry_delay_sec, max_retries)
+    lock = _get_webhook_lock(url)
+
+    async with lock:
+        max_attempts = 1 + len(retry_delays)
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            for attempt in range(max_attempts):
+                if min_interval > 0:
+                    last_sent = _WEBHOOK_LAST_SENT.get(url)
+                    if last_sent is not None:
+                        wait_sec = min_interval - (time.monotonic() - last_sent)
+                        if wait_sec > 0:
+                            await asyncio.sleep(wait_sec)
+
+                try:
+                    resp = await client.post(url, json=payload)
+                except httpx.RequestError as exc:
+                    _WEBHOOK_LAST_SENT[url] = time.monotonic()
+                    if attempt < len(retry_delays):
+                        delay = retry_delays[attempt]
+                        logger.warning(
+                            "Discord Webhook network error (%s); retrying (%d/%d) in %.1fs",
+                            exc,
+                            attempt + 1,
+                            len(retry_delays),
+                            delay,
+                        )
+                        await asyncio.sleep(delay)
+                        continue
+                    raise RuntimeError(f"Discord Webhook 연결 오류: {exc}") from exc
+
+                _WEBHOOK_LAST_SENT[url] = time.monotonic()
+                if resp.status_code in {200, 204}:
+                    return
+
+                if (resp.status_code == 429 or 500 <= resp.status_code < 600) and attempt < len(retry_delays):
+                    retry_after = parse_retry_after_header(resp.headers.get("Retry-After"))
+                    try:
+                        body = resp.json()
+                    except ValueError:
+                        body = {}
+                    if isinstance(body, dict) and body.get("retry_after") is not None:
+                        try:
+                            retry_after = max(retry_after or 0.0, float(body["retry_after"]))
+                        except (TypeError, ValueError):
+                            pass
+                    delay = max(retry_delays[attempt], retry_after or 0.0)
+                    logger.warning(
+                        "Discord Webhook HTTP %d; retrying (%d/%d) in %.1fs",
+                        resp.status_code,
+                        attempt + 1,
+                        len(retry_delays),
+                        delay,
+                    )
+                    await asyncio.sleep(delay)
+                    continue
+
+                raise RuntimeError(f"Discord Webhook 전송 실패 (HTTP {resp.status_code}): {resp.text[:200]}")
 
 
 class DiscordBotManager:
