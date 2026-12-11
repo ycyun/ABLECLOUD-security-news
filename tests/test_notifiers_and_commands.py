@@ -124,3 +124,55 @@ async def test_bot_commands_and_synology_outgoing_webhook(client, monkeypatch):
     help_msg = await handle_bot_command("/help", fmt="telegram")
     assert "/cve" in help_msg
     assert "/asset" in help_msg
+
+
+@pytest.mark.asyncio
+async def test_synology_rate_limit_spacing_and_411_retry(monkeypatch):
+    import httpx
+    from app.services.notifiers import synology as syno_mod
+
+    syno_mod._HOST_LAST_SENT.clear()
+    sleeps: list[float] = []
+
+    async def fake_sleep(sec: float) -> None:
+        sleeps.append(sec)
+
+    monkeypatch.setattr(syno_mod.asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(syno_mod, "SYNOLOGY_MIN_INTERVAL_SEC", 1.5)
+    monkeypatch.setattr(syno_mod, "SYNOLOGY_RETRY_DELAYS", (2.0, 4.0))
+
+    responses = [
+        httpx.Response(200, json={"success": True}),
+        httpx.Response(200, json={"success": False, "error": {"code": 411, "errors": "create post too fast"}}),
+        httpx.Response(200, json={"success": True}),
+    ]
+    call_count = 0
+
+    class FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, data=None, headers=None):
+            nonlocal call_count
+            resp = responses[call_count]
+            call_count += 1
+            return resp
+
+    monkeypatch.setattr(syno_mod.httpx, "AsyncClient", FakeAsyncClient)
+
+    # First send to channel 1 succeeds immediately
+    await syno_mod.send_synology_webhook("https://nas.example.com/webapi/entry.cgi?token=ch1", "msg 1")
+    assert call_count == 1
+    assert sleeps == []
+
+    # Second send to channel 2 on same NAS host waits for spacing, hits 411 once, retries, and succeeds!
+    await syno_mod.send_synology_webhook("https://nas.example.com/webapi/entry.cgi?token=ch2", "msg 2")
+    assert call_count == 3
+    assert any(s == 2.0 for s in sleeps)
+    assert len(sleeps) >= 2
