@@ -11,6 +11,8 @@ from weakref import WeakKeyDictionary
 
 import httpx
 
+from app.network_policy import safe_async_request
+from app.security import redact_sensitive_urls, sanitize_http_url
 from app.services.asset_matcher import format_asset_impact_report, format_asset_impact_summary
 from app.services.delivery_policy import build_retry_schedule, parse_retry_after_header
 
@@ -71,7 +73,7 @@ def build_synology_article_text(article: dict[str, Any]) -> str:
     prefix = "🚨 [긴급]" if urgent else "🛡️"
     src = article.get("source_group") or article.get("feed_name") or "보안 공지"
     title = article.get("title") or ""
-    link = article.get("link") or ""
+    link = sanitize_http_url(article.get("link"))
     pub = _format_local_pub(article.get("published_at"))
 
     lines = [f"{prefix} [{src}] {title}"]
@@ -109,7 +111,7 @@ def build_synology_cve_text(cve_data: dict[str, Any]) -> str:
     score_txt = f"{score:.1f} ({sev})" if isinstance(score, (int, float)) else sev
     asset_report = format_asset_impact_report(cve_data.get("affected_assets") or [])
     summary = (cve_data.get("ai_summary") or cve_data.get("description") or "").strip()
-    nvd_url = cve_data.get("nvd_url") or f"https://nvd.nist.gov/vuln/detail/{cve_id}"
+    nvd_url = sanitize_http_url(cve_data.get("nvd_url")) or f"https://nvd.nist.gov/vuln/detail/{cve_id}"
     related = cve_data.get("related_articles") or []
 
     lines = [f"🔍 [CVE 요약] {cve_id} | CVSS: {score_txt}"]
@@ -121,7 +123,7 @@ def build_synology_cve_text(cve_data: dict[str, Any]) -> str:
         for a in related[:5]:
             src = a.get("source_group") or a.get("feed_name") or "국내공지"
             title = a.get("title") or ""
-            link = a.get("link") or ""
+            link = sanitize_http_url(a.get("link"))
             dt = (a.get("published_at") or "")[:10]
             if link:
                 lines.append(f"▶ [{src}] <{link}|{title}> ({dt})")
@@ -172,45 +174,31 @@ async def send_synology_webhook(
 
     async with lock:
         max_attempts = 1 + len(retry_delays)
-        async with httpx.AsyncClient(timeout=15.0, verify=verify_ssl) as client:
-            for attempt in range(max_attempts):
-                if min_interval > 0:
-                    last_sent = _HOST_LAST_SENT.get(host_key)
-                    if last_sent is not None:
-                        wait_sec = min_interval - (time.monotonic() - last_sent)
-                        if wait_sec > 0:
-                            await asyncio.sleep(wait_sec)
+        for attempt in range(max_attempts):
+            if min_interval > 0:
+                last_sent = _HOST_LAST_SENT.get(host_key)
+                if last_sent is not None:
+                    wait_sec = min_interval - (time.monotonic() - last_sent)
+                    if wait_sec > 0:
+                        await asyncio.sleep(wait_sec)
 
-                try:
-                    resp = await client.post(
-                        url,
-                        data={"payload": payload_json},
-                        headers={"Content-Type": "application/x-www-form-urlencoded"},
-                    )
-                except httpx.RequestError as exc:
-                    _HOST_LAST_SENT[host_key] = time.monotonic()
-                    if attempt < len(retry_delays):
-                        delay = retry_delays[attempt]
-                        logger.warning(
-                            "Synology Chat network error (%s) for %s; retrying (%d/%d) in %.1fs",
-                            exc,
-                            host_key,
-                            attempt + 1,
-                            len(retry_delays),
-                            delay,
-                        )
-                        await asyncio.sleep(delay)
-                        continue
-                    raise RuntimeError(f"Synology Chat 연결 오류: {exc}") from exc
-
+            try:
+                resp = await safe_async_request(
+                    "POST",
+                    url,
+                    timeout=15.0,
+                    verify=verify_ssl,
+                    data={"payload": payload_json},
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                )
+            except httpx.RequestError as exc:
                 _HOST_LAST_SENT[host_key] = time.monotonic()
-
-                if (resp.status_code == 429 or 500 <= resp.status_code < 600) and attempt < len(retry_delays):
-                    retry_after = parse_retry_after_header(resp.headers.get("Retry-After"))
-                    delay = max(retry_delays[attempt], retry_after or 0.0)
+                safe_exc = redact_sensitive_urls(str(exc))
+                if attempt < len(retry_delays):
+                    delay = retry_delays[attempt]
                     logger.warning(
-                        "Synology Chat HTTP %d for %s; retrying (%d/%d) in %.1fs",
-                        resp.status_code,
+                        "Synology Chat network error (%s) for %s; retrying (%d/%d) in %.1fs",
+                        safe_exc,
                         host_key,
                         attempt + 1,
                         len(retry_delays),
@@ -218,28 +206,47 @@ async def send_synology_webhook(
                     )
                     await asyncio.sleep(delay)
                     continue
+                raise RuntimeError(f"Synology Chat 연결 오류: {safe_exc}") from exc
 
-                if resp.status_code != 200:
-                    raise RuntimeError(f"Synology Chat 전송 실패 (HTTP {resp.status_code}): {resp.text[:200]}")
+            _HOST_LAST_SENT[host_key] = time.monotonic()
 
-                try:
-                    body = resp.json()
-                except ValueError:
-                    return
+            if (resp.status_code == 429 or 500 <= resp.status_code < 600) and attempt < len(retry_delays):
+                retry_after = parse_retry_after_header(resp.headers.get("Retry-After"))
+                delay = max(retry_delays[attempt], retry_after or 0.0)
+                logger.warning(
+                    "Synology Chat HTTP %d for %s; retrying (%d/%d) in %.1fs",
+                    resp.status_code,
+                    host_key,
+                    attempt + 1,
+                    len(retry_delays),
+                    delay,
+                )
+                await asyncio.sleep(delay)
+                continue
 
-                if isinstance(body, dict) and body.get("success") is False:
-                    err = body.get("error")
-                    if _is_synology_rate_limit_error(err) and attempt < len(retry_delays):
-                        delay = retry_delays[attempt]
-                        logger.warning(
-                            "Synology Chat rate limit (%s) for %s; retrying (%d/%d) in %.1fs",
-                            err,
-                            host_key,
-                            attempt + 1,
-                            len(retry_delays),
-                            delay,
-                        )
-                        await asyncio.sleep(delay)
-                        continue
-                    raise RuntimeError(f"Synology Chat API 오류: {err}")
+            if resp.status_code != 200:
+                raise RuntimeError(
+                    f"Synology Chat 전송 실패 (HTTP {resp.status_code}): {redact_sensitive_urls(resp.text[:200])}"
+                )
+
+            try:
+                body = resp.json()
+            except ValueError:
                 return
+
+            if isinstance(body, dict) and body.get("success") is False:
+                err = body.get("error")
+                if _is_synology_rate_limit_error(err) and attempt < len(retry_delays):
+                    delay = retry_delays[attempt]
+                    logger.warning(
+                        "Synology Chat rate limit (%s) for %s; retrying (%d/%d) in %.1fs",
+                        err,
+                        host_key,
+                        attempt + 1,
+                        len(retry_delays),
+                        delay,
+                    )
+                    await asyncio.sleep(delay)
+                    continue
+                raise RuntimeError(f"Synology Chat API 오류: {redact_sensitive_urls(str(err))}")
+            return

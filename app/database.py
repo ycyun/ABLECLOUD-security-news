@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from app.config import settings
-from app.security import hash_password
+from app.security import SECRET_PREFIX, encrypt_secret, hash_password
 
 DEFAULT_FEEDS: list[dict[str, Any]] = [
     {
@@ -104,7 +104,6 @@ class Database:
         with self._lock:
             conn = sqlite3.connect(str(self._db_path), timeout=30, check_same_thread=False)
             conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA foreign_keys=ON")
             try:
                 yield conn
@@ -117,6 +116,7 @@ class Database:
 
     def init_db(self) -> None:
         with self.connection() as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS feeds (
@@ -306,10 +306,39 @@ class Database:
                     username TEXT NOT NULL UNIQUE,
                     password_hash TEXT NOT NULL,
                     salt TEXT NOT NULL,
+                    token_version INTEGER NOT NULL DEFAULT 1,
                     created_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS bot_users (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    platform TEXT NOT NULL,
+                    user_id TEXT NOT NULL,
+                    username TEXT NOT NULL DEFAULT '',
+                    display_name TEXT NOT NULL DEFAULT '',
+                    last_channel_ref TEXT NOT NULL DEFAULT '',
+                    last_command TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    note TEXT NOT NULL DEFAULT '',
+                    attempt_count INTEGER NOT NULL DEFAULT 1,
+                    requested_at TEXT NOT NULL,
+                    last_seen_at TEXT NOT NULL,
+                    decided_at TEXT NOT NULL DEFAULT '',
+                    decided_by TEXT NOT NULL DEFAULT '',
+                    UNIQUE(platform, user_id)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_bot_users_status ON bot_users(status);
+                CREATE INDEX IF NOT EXISTS idx_bot_users_platform ON bot_users(platform);
                 """
             )
+
+            user_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(users)").fetchall()
+            }
+            if "token_version" not in user_cols:
+                conn.execute("ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 1")
 
             now = utc_now_iso()
             # Seed default RSS feeds only if feeds table is empty
@@ -334,7 +363,12 @@ class Database:
                 "ollama_model": settings.ollama_model,
                 "ollama_auto_mode": "urgent",  # off | urgent | all
                 "ollama_prompt": DEFAULT_OLLAMA_PROMPT,
-                "nvd_api_key": settings.nvd_api_key,
+                "nvd_api_key": encrypt_secret(settings.nvd_api_key) if settings.nvd_api_key else "",
+                "outbound_blocked_cidrs": settings.outbound_blocked_cidrs,
+                "outbound_allowed_cidrs": settings.outbound_allowed_cidrs,
+                "inbound_blocked_cidrs": settings.inbound_blocked_cidrs,
+                "trusted_proxy_cidrs": settings.trusted_proxy_cidrs,
+                "bot_whitelist_enabled": "true",
                 "skip_initial_sync_notifications": "true",
                 "auto_cve_enrich": "true",
                 "auto_cve_max_per_article": "5",
@@ -353,13 +387,43 @@ class Database:
                     (k, v),
                 )
 
+            # One-time plaintext -> enc:v1: secret migration
+            nvd_row = conn.execute("SELECT value FROM app_settings WHERE key = 'nvd_api_key'").fetchone()
+            if nvd_row:
+                nvd_val = nvd_row["value"] or ""
+                if nvd_val and not nvd_val.startswith(SECRET_PREFIX):
+                    conn.execute(
+                        "UPDATE app_settings SET value = ? WHERE key = 'nvd_api_key'",
+                        (encrypt_secret(nvd_val),),
+                    )
+
+            secret_cfg_keys = ("bot_token", "webhook_url", "outgoing_token")
+            for ch_row in conn.execute("SELECT id, config_json FROM channels").fetchall():
+                try:
+                    cfg = json.loads(ch_row["config_json"] or "{}")
+                except Exception:
+                    continue
+                if not isinstance(cfg, dict):
+                    continue
+                changed = False
+                for sk in secret_cfg_keys:
+                    sv = cfg.get(sk)
+                    if isinstance(sv, str) and sv and not sv.startswith(SECRET_PREFIX):
+                        cfg[sk] = encrypt_secret(sv)
+                        changed = True
+                if changed:
+                    conn.execute(
+                        "UPDATE channels SET config_json = ? WHERE id = ?",
+                        (json.dumps(cfg, ensure_ascii=False), ch_row["id"]),
+                    )
+
             # Seed admin account from env if configured and no user exists yet
             if settings.admin_username and settings.admin_password:
                 user_cnt = conn.execute("SELECT COUNT(*) AS cnt FROM users").fetchone()["cnt"]
                 if user_cnt == 0:
                     pw_hash, salt = hash_password(settings.admin_password)
                     conn.execute(
-                        "INSERT INTO users (username, password_hash, salt, created_at) VALUES (?, ?, ?, ?)",
+                        "INSERT INTO users (username, password_hash, salt, token_version, created_at) VALUES (?, ?, ?, 1, ?)",
                         (settings.admin_username, pw_hash, salt, now),
                     )
 
@@ -412,19 +476,37 @@ class Database:
         now = utc_now_iso()
         with self.connection() as conn:
             cur = conn.execute(
-                "INSERT INTO users (username, password_hash, salt, created_at) VALUES (?, ?, ?, ?)",
+                "INSERT INTO users (username, password_hash, salt, token_version, created_at) VALUES (?, ?, ?, 1, ?)",
                 (username.strip(), pw_hash, salt, now),
             )
-            row = conn.execute("SELECT id, username, created_at FROM users WHERE id = ?", (cur.lastrowid,)).fetchone()
+            row = conn.execute(
+                "SELECT id, username, token_version, created_at FROM users WHERE id = ?",
+                (cur.lastrowid,),
+            ).fetchone()
             return dict(row)
 
-    def update_user_password(self, user_id: int, new_password: str) -> None:
+    def update_user_password(self, user_id: int, new_password: str) -> int:
         pw_hash, salt = hash_password(new_password)
         with self.connection() as conn:
             conn.execute(
-                "UPDATE users SET password_hash = ?, salt = ? WHERE id = ?",
+                "UPDATE users SET password_hash = ?, salt = ?, token_version = token_version + 1 WHERE id = ?",
                 (pw_hash, salt, user_id),
             )
+            row = conn.execute("SELECT token_version FROM users WHERE id = ?", (user_id,)).fetchone()
+            return int(row["token_version"]) if row else 1
+
+    def bump_user_token_version(self, user_id: int) -> int:
+        with self.connection() as conn:
+            conn.execute(
+                "UPDATE users SET token_version = token_version + 1 WHERE id = ?",
+                (user_id,),
+            )
+            row = conn.execute("SELECT token_version FROM users WHERE id = ?", (user_id,)).fetchone()
+            return int(row["token_version"]) if row else 1
+
+    def bump_all_users_token_version(self) -> None:
+        with self.connection() as conn:
+            conn.execute("UPDATE users SET token_version = token_version + 1")
 
     # ---------- Generic row helpers ----------
     @staticmethod

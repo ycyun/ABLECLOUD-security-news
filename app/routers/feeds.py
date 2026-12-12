@@ -6,7 +6,8 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field
 
 from app.database import db, utc_now_iso
-from app.security import require_auth, validate_http_url
+from app.network_policy import validate_outbound_url
+from app.security import require_auth
 from app.services.activity_logger import get_actor_name, record_audit_log
 from app.services.rss_fetcher import sync_all_enabled_feeds, sync_single_feed
 
@@ -53,7 +54,7 @@ def create_feed(
     user_ctx: dict[str, Any] = Depends(require_auth),
 ) -> dict[str, Any]:
     try:
-        url = validate_http_url(body.url)
+        url = validate_outbound_url(body.url)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -103,7 +104,7 @@ def update_feed(
         source_group = body.source_group.strip() if body.source_group is not None else existing["source_group"]
         if body.url is not None:
             try:
-                url = validate_http_url(body.url)
+                url = validate_outbound_url(body.url)
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
         else:

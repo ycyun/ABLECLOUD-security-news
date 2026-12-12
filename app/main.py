@@ -4,15 +4,33 @@ import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, AsyncIterator
+from urllib.parse import urlparse
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from app.config import settings
 from app.database import db
-from app.routers import articles, assets, auth, channels, cve, feeds, logs, settings as settings_router, webhooks
+from app.network_policy import (
+    extract_client_ip,
+    is_https_request,
+    is_ip_blocked_inbound,
+    is_trusted_proxy_peer,
+)
+from app.routers import (
+    articles,
+    assets,
+    auth,
+    bot_users,
+    channels,
+    cve,
+    feeds,
+    logs,
+    settings as settings_router,
+    webhooks,
+)
 from app.services.notifiers.discord_bot import discord_bot_manager
 from app.services.notifiers.telegram import telegram_poller
 from app.services.rss_fetcher import sync_all_enabled_feeds
@@ -90,7 +108,92 @@ app = FastAPI(
     title="VulnWatch - 보호나라 · KISA 보안 취약점 알림 봇",
     version="1.0.0",
     lifespan=lifespan,
+    docs_url="/docs" if settings.enable_api_docs else None,
+    redoc_url="/redoc" if settings.enable_api_docs else None,
+    openapi_url="/openapi.json" if settings.enable_api_docs else None,
 )
+
+_CSP_HEADER = (
+    "default-src 'self'; "
+    "script-src 'self'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data:; "
+    "font-src 'self'; "
+    "connect-src 'self'; "
+    "object-src 'none'; "
+    "base-uri 'self'; "
+    "frame-ancestors 'none'; "
+    "form-action 'self'"
+)
+_CSRF_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+_SPA_ROUTES = {"setup", "login", "cve", "assets", "feeds", "channels", "logs", "admin", "settings"}
+
+
+@app.middleware("http")
+async def security_policy_middleware(request: Request, call_next: Any) -> Response:
+    response: Response | None = None
+    path = request.url.path
+
+    # 1. Inbound IP Blocklist (excluding /api/health)
+    if path != "/api/health":
+        client_ip = extract_client_ip(request)
+        if is_ip_blocked_inbound(client_ip):
+            response = JSONResponse(
+                status_code=403,
+                content={"detail": "접근이 차단된 IP 대역입니다."},
+            )
+
+    # 2. CSRF Protection on state-changing /api/* endpoints (excluding /api/webhooks/*)
+    if (
+        response is None
+        and request.method.upper() in _CSRF_METHODS
+        and path.startswith("/api/")
+        and not path.startswith("/api/webhooks/")
+    ):
+        if request.headers.get("x-requested-with") != "VulnWatch":
+            response = JSONResponse(
+                status_code=403,
+                content={"detail": "CSRF 검증 실패: X-Requested-With 헤더가 올바르지 않습니다."},
+            )
+        else:
+            host_hdr = (request.headers.get("host") or "").strip().lower()
+            allowed_hosts = {host_hdr} if host_hdr else set()
+            if is_trusted_proxy_peer(request):
+                xfh = (request.headers.get("x-forwarded-host") or "").split(",")[0].strip().lower()
+                if xfh:
+                    allowed_hosts.add(xfh)
+
+            origin = (request.headers.get("origin") or "").strip()
+            referer = (request.headers.get("referer") or "").strip()
+            if origin:
+                origin_host = urlparse(origin).netloc.lower()
+                if not origin_host or origin_host not in allowed_hosts:
+                    response = JSONResponse(
+                        status_code=403,
+                        content={"detail": "CSRF 검증 실패: 허용되지 않은 Origin입니다."},
+                    )
+            elif referer:
+                referer_host = urlparse(referer).netloc.lower()
+                if not referer_host or referer_host not in allowed_hosts:
+                    response = JSONResponse(
+                        status_code=403,
+                        content={"detail": "CSRF 검증 실패: 허용되지 않은 Referer입니다."},
+                    )
+
+    # 3. Execute downstream handler
+    if response is None:
+        response = await call_next(request)
+
+    # 4. Attach HTTP Security Headers to EVERY response (including early 403s)
+    response.headers["Content-Security-Policy"] = _CSP_HEADER
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+    if is_https_request(request):
+        response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+    return response
+
 
 app.include_router(auth.router)
 app.include_router(feeds.router)
@@ -98,6 +201,7 @@ app.include_router(articles.router)
 app.include_router(assets.router)
 app.include_router(cve.router)
 app.include_router(channels.router)
+app.include_router(bot_users.router)
 app.include_router(logs.router)
 app.include_router(settings_router.router)
 app.include_router(webhooks.router)
@@ -122,6 +226,7 @@ def serve_spa_root() -> FileResponse:
 
 @app.get("/{full_path:path}", include_in_schema=False)
 def serve_spa_deeplink(full_path: str) -> FileResponse:
-    if full_path.startswith(("api/", "static/")) or full_path in {"api", "static"}:
-        raise HTTPException(status_code=404, detail="Not Found")
-    return FileResponse(STATIC_DIR / "index.html", headers=NO_CACHE_HEADERS)
+    normalized = full_path.strip("/")
+    if normalized in _SPA_ROUTES or normalized.startswith("cve/"):
+        return FileResponse(STATIC_DIR / "index.html", headers=NO_CACHE_HEADERS)
+    raise HTTPException(status_code=404, detail="Not Found")

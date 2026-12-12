@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from app.database import db
+from app.security import sanitize_http_url
 from app.services.asset_matcher import format_asset_impact_report, format_asset_impact_summary
 from app.services.cve_service import lookup_and_summarize_cve, normalize_cve_id
 
@@ -39,7 +40,7 @@ def _format_article_line(row: dict[str, Any], fmt: str = "plain") -> str:
     asset_badge = f" [🎯 {', '.join(asset_tags)}]" if asset_tags else ""
     src = row.get("source_group") or row.get("feed_name") or "보안"
     title = row.get("title", "")
-    link = row.get("link", "")
+    link = sanitize_http_url(row.get("link"))
     date_part = (row.get("published_at") or "")[:10]
 
     if fmt == "telegram":
@@ -49,7 +50,8 @@ def _format_article_line(row: dict[str, Any], fmt: str = "plain") -> str:
         l = escape_html(link)
         b = escape_html(asset_badge)
         s = escape_html(src)
-        return f"{prefix}[{s}] <a href=\"{l}\">{t}</a>{b} ({date_part})"
+        link_part = f"<a href=\"{l}\">{t}</a>" if l else t
+        return f"{prefix}[{s}] {link_part}{b} ({date_part})"
     if fmt == "synology":
         link_part = f"<{link}|{title}>" if link else title
         return f"{prefix}[{src}] {link_part}{asset_badge} ({date_part})"
@@ -292,7 +294,7 @@ async def _cmd_cve(raw_cve: str, fmt: str) -> str:
     score_txt = f"{score:.1f} ({sev})" if isinstance(score, (int, float)) else sev
     asset_report = format_asset_impact_report(data.get("affected_assets") or [])
     summary = data.get("ai_summary") or data.get("description") or ""
-    nvd_url = data.get("nvd_url", f"https://nvd.nist.gov/vuln/detail/{cve_id}")
+    nvd_url = sanitize_http_url(data.get("nvd_url")) or f"https://nvd.nist.gov/vuln/detail/{cve_id}"
     related = data.get("related_articles") or []
 
     if fmt == "telegram":
@@ -308,7 +310,12 @@ async def _cmd_cve(raw_cve: str, fmt: str) -> str:
             for a in related[:5]:
                 src = escape_html(a.get("source_group") or "국내공지")
                 dt = escape_html((a.get("published_at") or "")[:10])
-                lines.append(f"▶ [{src}] <a href=\"{escape_html(a['link'])}\"><b>{escape_html(a['title'])}</b></a> ({dt})")
+                safe_link = sanitize_http_url(a.get("link"))
+                safe_title = escape_html(a.get("title") or "")
+                if safe_link:
+                    lines.append(f"▶ [{src}] <a href=\"{escape_html(safe_link)}\"><b>{safe_title}</b></a> ({dt})")
+                else:
+                    lines.append(f"▶ [{src}] <b>{safe_title}</b> ({dt})")
         lines.append(f"\n🧠 <b>요약</b>\n{escape_html(summary)}")
         lines.append(f"\n🌐 <a href=\"{escape_html(nvd_url)}\">NVD 영문 원문 보기</a>")
         return "\n".join(lines)
@@ -322,7 +329,12 @@ async def _cmd_cve(raw_cve: str, fmt: str) -> str:
             for a in related[:5]:
                 src = a.get("source_group") or "국내공지"
                 dt = (a.get("published_at") or "")[:10]
-                lines.append(f"▶ [{src}] <{a['link']}|{a['title']}> ({dt})")
+                safe_link = sanitize_http_url(a.get("link"))
+                title_txt = a.get("title") or ""
+                if safe_link:
+                    lines.append(f"▶ [{src}] <{safe_link}|{title_txt}> ({dt})")
+                else:
+                    lines.append(f"▶ [{src}] {title_txt} ({dt})")
         lines.append(f"\n🧠 요약\n{summary}")
         lines.append(f"\n🌐 NVD 원문: <{nvd_url}|NVD 상세 보기>")
         return "\n".join(lines)
@@ -336,7 +348,12 @@ async def _cmd_cve(raw_cve: str, fmt: str) -> str:
         for a in related[:5]:
             src = a.get("source_group") or "국내공지"
             dt = (a.get("published_at") or "")[:10]
-            lines.append(f"▶ **[{src}]** [{a['title']}]({a['link']}) `{dt}`")
+            safe_link = sanitize_http_url(a.get("link"))
+            title_txt = a.get("title") or ""
+            if safe_link:
+                lines.append(f"▶ **[{src}]** [{title_txt}]({safe_link}) `{dt}`")
+            else:
+                lines.append(f"▶ **[{src}]** {title_txt} `{dt}`")
     lines.append(f"\n🧠 **요약**\n{summary}")
     lines.append(f"\n🌐 [NVD 영문 원문 보기]({nvd_url})")
     return "\n".join(lines)

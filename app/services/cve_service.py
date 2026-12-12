@@ -10,6 +10,8 @@ from typing import Any
 import httpx
 
 from app.database import db, utc_now_iso
+from app.network_policy import safe_async_request
+from app.security import decrypt_secret_safe, sanitize_http_url
 from app.services.advisory_parser import fetch_boho_affected_products
 from app.services.asset_matcher import (
     _load_enabled_profiles,
@@ -167,7 +169,7 @@ def parse_nvd_response(cve_id: str, data: dict[str, Any]) -> dict[str, Any] | No
     # References
     references: list[str] = []
     for ref in cve.get("references") or []:
-        url = (ref.get("url") or "").strip()
+        url = sanitize_http_url(ref.get("url"))
         if url and url not in references:
             references.append(url)
         if len(references) >= 8:
@@ -268,7 +270,13 @@ def parse_cveorg_response(cve_id: str, data: dict[str, Any]) -> dict[str, Any] |
             if cid and cid not in cwe_list:
                 cwe_list.append(cid)
 
-    references = [r.get("url") for r in (cna.get("references") or []) if r.get("url")][:8]
+    references: list[str] = []
+    for r in cna.get("references") or []:
+        url = sanitize_http_url(r.get("url"))
+        if url and url not in references:
+            references.append(url)
+        if len(references) >= 8:
+            break
     published = (data.get("cveMetadata") or {}).get("datePublished") or ""
 
     return {
@@ -324,6 +332,7 @@ def parse_redhat_response(cve_id: str, data: dict[str, Any]) -> dict[str, Any] |
         desc = (data.get("bugzilla") or {}).get("description") or ""
     if score is None and not desc and severity == "UNKNOWN":
         return None
+    rh_ref = sanitize_http_url(f"https://access.redhat.com/security/cve/{cve_id.lower()}")
     return {
         "cve_id": cve_id.upper(),
         "cvss_score": score,
@@ -332,27 +341,42 @@ def parse_redhat_response(cve_id: str, data: dict[str, Any]) -> dict[str, Any] |
         "cwe_ids": cwe,
         "description": desc,
         "affected_products": [],
-        "references": [f"https://access.redhat.com/security/cve/{cve_id.lower()}"],
+        "references": [rh_ref] if rh_ref else [],
         "source": "Red Hat Security Data",
         "published_at": data.get("public_date") or "",
     }
 
 
-async def fetch_external_cve(cve_id: str) -> dict[str, Any] | None:
+async def fetch_external_cve(
+    cve_id: str,
+    *,
+    client: httpx.AsyncClient | None = None,
+) -> dict[str, Any] | None:
     """Fetch CVE details from NVD API v2.0, supplementing/falling back with CVE.org (CNA+ADP)
     and Red Hat Security Data API when NVD lacks CVSS scores or affected version ranges."""
     headers = {"User-Agent": "VulnWatch-KISA-Bot/1.0"}
-    nvd_key = db.get_setting("nvd_api_key", "").strip()
+    nvd_key = decrypt_secret_safe(db.get_setting("nvd_api_key", "")).strip()
     if nvd_key:
         headers["apiKey"] = nvd_key
 
     result: dict[str, Any] | None = None
     sources_used: list[str] = []
 
-    async with httpx.AsyncClient(timeout=15.0, follow_redirects=True, headers=headers) as client:
+    async def _run_queries(active_client: httpx.AsyncClient, req_headers: dict[str, str] | None) -> None:
+        nonlocal result
+
         # 1. Try NVD API 2.0
         try:
-            resp = await client.get(NVD_API_URL, params={"cveId": cve_id})
+            resp = await safe_async_request(
+                "GET",
+                NVD_API_URL,
+                client=active_client,
+                timeout=15.0,
+                headers=req_headers,
+                params={"cveId": cve_id},
+                max_redirects=5,
+                max_bytes=5 * 1024 * 1024,
+            )
             if resp.status_code == 200:
                 parsed = parse_nvd_response(cve_id, resp.json())
                 if parsed:
@@ -364,7 +388,15 @@ async def fetch_external_cve(cve_id: str) -> dict[str, Any] | None:
         # 2. Query CVE.org if NVD failed OR lacks affected_products OR lacks CVSS score
         if result is None or not result.get("affected_products") or result.get("cvss_score") is None:
             try:
-                resp = await client.get(CVEORG_API_URL.format(cve_id=cve_id))
+                resp = await safe_async_request(
+                    "GET",
+                    CVEORG_API_URL.format(cve_id=cve_id),
+                    client=active_client,
+                    timeout=15.0,
+                    headers=req_headers,
+                    max_redirects=5,
+                    max_bytes=5 * 1024 * 1024,
+                )
                 if resp.status_code == 200:
                     cveorg = parse_cveorg_response(cve_id, resp.json())
                     if cveorg:
@@ -392,7 +424,15 @@ async def fetch_external_cve(cve_id: str) -> dict[str, Any] | None:
         # 3. Query Red Hat Security Data API if CVSS score is STILL missing (common for Linux kernel / EL9 CVEs)
         if result is None or result.get("cvss_score") is None:
             try:
-                resp = await client.get(REDHAT_CVE_API_URL.format(cve_id=cve_id))
+                resp = await safe_async_request(
+                    "GET",
+                    REDHAT_CVE_API_URL.format(cve_id=cve_id),
+                    client=active_client,
+                    timeout=15.0,
+                    headers=req_headers,
+                    max_redirects=5,
+                    max_bytes=5 * 1024 * 1024,
+                )
                 if resp.status_code == 200:
                     rh = parse_redhat_response(cve_id, resp.json())
                     if rh:
@@ -416,6 +456,12 @@ async def fetch_external_cve(cve_id: str) -> dict[str, Any] | None:
                                 sources_used.append("Red Hat")
             except Exception as exc:
                 logger.warning("Red Hat CVE lookup failed for %s: %s", cve_id, exc)
+
+    if client is not None:
+        await _run_queries(client, headers)
+    else:
+        async with httpx.AsyncClient(timeout=15.0, follow_redirects=False, headers=headers) as owned_client:
+            await _run_queries(owned_client, None)
 
     if result and sources_used:
         result["source"] = " + ".join(sources_used)
@@ -450,7 +496,9 @@ def _get_cached_cve(cve_id: str) -> dict[str, Any] | None:
         d["affected_products"] = [
             p for p in db.parse_json_field(d.pop("affected_products_json", "[]"), []) if not is_git_cpe_entry(p)
         ]
-        d["references"] = db.parse_json_field(d.pop("references_json", "[]"), [])
+        d["references"] = [
+            u for u in (sanitize_http_url(item) for item in db.parse_json_field(d.pop("references_json", "[]"), [])) if u
+        ]
         return d
 
 
@@ -593,7 +641,7 @@ async def lookup_and_summarize_cve(raw_cve_id: str, refresh: bool = False) -> di
                     "cwe_ids": "",
                     "description": related_articles[0].get("raw_summary") or related_articles[0].get("title") or "",
                     "affected_products": [],
-                    "references": [a["link"] for a in related_articles if a.get("link")][:5],
+                    "references": [u for u in (sanitize_http_url(a.get("link")) for a in related_articles) if u][:5],
                     "source": "로컬 국내 공지",
                     "published_at": related_articles[0].get("published_at") or "",
                 }
@@ -941,7 +989,7 @@ class CveBatchManager:
             return self.get_status()
 
         if delay_seconds is None:
-            has_nvd_key = bool(db.get_setting("nvd_api_key", "").strip())
+            has_nvd_key = bool(decrypt_secret_safe(db.get_setting("nvd_api_key", "")).strip())
             delay_seconds = 0.25 if has_nvd_key else 1.0
 
         self._task = asyncio.create_task(self._run(mode, targets, force, delay_seconds))

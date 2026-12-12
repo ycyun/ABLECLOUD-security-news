@@ -156,6 +156,7 @@ hr.divider { border: 0; border-top: 1px solid var(--border); margin: 10px 0; }
 }
 .nav-badge.danger { background: var(--danger-bg); color: var(--danger); }
 .nav-badge.accent { background: var(--accent-bg); color: var(--accent); }
+.nav-badge.warn { background: var(--warn-bg); color: var(--warn); }
 
 .sidebar-footer {
   border-top: 1px solid var(--border);
@@ -774,8 +775,16 @@ tr:hover td { background: rgba(148, 163, 184, 0.04); }
   border: 1px solid rgba(245, 158, 11, 0.35);
 }
 
+.bot-user-add-form {
+  display: grid;
+  grid-template-columns: 145px minmax(150px, 1fr) minmax(135px, 1fr) 165px minmax(135px, 1fr) auto;
+  gap: 8px;
+  align-items: center;
+}
+
 @media (max-width: 1100px) {
   .log-kpi-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .bot-user-add-form { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 
 @media (max-width: 900px) {
@@ -786,4 +795,5 @@ tr:hover td { background: rgba(148, 163, 184, 0.04); }
   .split-grid { grid-template-columns: 1fr; }
   .form-row-3 { grid-template-columns: 1fr; }
   .log-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .bot-user-add-form { grid-template-columns: 1fr; }
 }

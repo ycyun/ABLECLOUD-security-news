@@ -15,7 +15,7 @@ from app.services.activity_logger import record_audit_log
 from app.services.asset_matcher import rescan_all_articles
 from app.services.cve_service import count_impacted_cves_by_tag
 from app.services.rpm_parser import get_search_terms, parse_rpm_list
-from app.security import require_auth
+from app.security import read_upload_with_limit, require_auth, sanitize_csv_cell
 
 router = APIRouter(prefix="/api/assets", tags=["assets"], dependencies=[Depends(require_auth)])
 
@@ -43,7 +43,7 @@ class AssetProfileCreate(BaseModel):
     tag: str = Field(..., min_length=1, max_length=80)
     description: str = Field(default="", max_length=300)
     enabled: bool = True
-    rpm_text: str = Field(default="")
+    rpm_text: str = Field(default="", max_length=2_000_000)
 
 
 class AssetProfileUpdate(BaseModel):
@@ -53,12 +53,12 @@ class AssetProfileUpdate(BaseModel):
 
 
 class RpmImportRequest(BaseModel):
-    rpm_text: str = Field(..., min_length=1)
+    rpm_text: str = Field(..., min_length=1, max_length=2_000_000)
     replace_existing: bool = True
 
 
 class RpmPreviewRequest(BaseModel):
-    rpm_text: str = Field(default="")
+    rpm_text: str = Field(default="", max_length=2_000_000)
 
 
 def _replace_profile_packages(profile_id: int, rpm_text: str, replace_existing: bool = True) -> int:
@@ -355,14 +355,14 @@ def export_all_assets(format: str = Query(default="json", pattern="^(json|csv)$"
             for pkg in item["packages"]:
                 writer.writerow(
                     [
-                        item["tag"],
-                        item["description"],
-                        pkg["normalized_product"],
-                        pkg["package_name"],
-                        pkg["version"],
-                        pkg["release"],
-                        pkg["arch"],
-                        pkg["raw_line"],
+                        sanitize_csv_cell(item["tag"]),
+                        sanitize_csv_cell(item["description"]),
+                        sanitize_csv_cell(pkg["normalized_product"]),
+                        sanitize_csv_cell(pkg["package_name"]),
+                        sanitize_csv_cell(pkg["version"]),
+                        sanitize_csv_cell(pkg["release"]),
+                        sanitize_csv_cell(pkg["arch"]),
+                        sanitize_csv_cell(pkg["raw_line"]),
                     ]
                 )
         return _attachment_response(
@@ -390,8 +390,8 @@ async def import_all_assets(
     if mode not in {"merge", "replace"}:
         raise HTTPException(status_code=400, detail="mode는 'merge' 또는 'replace'여야 합니다.")
 
-    raw = await file.read()
-    if not raw or len(raw) > 50 * 1024 * 1024:
+    raw = await read_upload_with_limit(file, 50 * 1024 * 1024)
+    if not raw:
         raise HTTPException(status_code=400, detail="유효한 JSON 파일을 업로드해 주세요 (최대 50MB).")
 
     try:
@@ -538,13 +538,13 @@ def export_single_asset(
         for pkg in pkg_dicts:
             writer.writerow(
                 [
-                    prof["tag"],
-                    pkg["normalized_product"],
-                    pkg["package_name"],
-                    pkg["version"],
-                    pkg["release"],
-                    pkg["arch"],
-                    pkg["raw_line"],
+                    sanitize_csv_cell(prof["tag"]),
+                    sanitize_csv_cell(pkg["normalized_product"]),
+                    sanitize_csv_cell(pkg["package_name"]),
+                    sanitize_csv_cell(pkg["version"]),
+                    sanitize_csv_cell(pkg["release"]),
+                    sanitize_csv_cell(pkg["arch"]),
+                    sanitize_csv_cell(pkg["raw_line"]),
                 ]
             )
         return _attachment_response(

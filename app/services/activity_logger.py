@@ -7,7 +7,8 @@ from typing import Any
 from fastapi import Request
 
 from app.database import db, utc_now_iso
-from app.security import mask_secret
+from app.network_policy import extract_client_ip as _extract_client_ip
+from app.security import mask_secret, redact_sensitive_urls
 
 logger = logging.getLogger(__name__)
 
@@ -23,16 +24,8 @@ _SENSITIVE_KEY_TOKENS = (
 
 
 def extract_client_ip(request: Request | None) -> str:
-    """Extract real client IP considering common reverse-proxy headers."""
-    if request is None:
-        return ""
-    for header in ("cf-connecting-ip", "x-forwarded-for", "x-real-ip"):
-        val = (request.headers.get(header) or "").strip()
-        if val:
-            return val.split(",")[0].strip()[:64]
-    if request.client and request.client.host:
-        return str(request.client.host)[:64]
-    return ""
+    """Extract real client IP delegating to app.network_policy.extract_client_ip."""
+    return _extract_client_ip(request)
 
 
 def extract_user_agent(request: Request | None) -> str:
@@ -66,7 +59,7 @@ def sanitize_details(obj: Any, _depth: int = 0) -> Any:
     if isinstance(obj, (list, tuple)):
         return [sanitize_details(item, _depth + 1) for item in obj[:50]]
     if isinstance(obj, str):
-        return obj[:500]
+        return redact_sensitive_urls(obj)[:500]
     return obj
 
 
@@ -109,7 +102,7 @@ def record_sync_log(
                     1 if initial_sync_skipped else 0,
                     max(0, int(duration_ms or 0)),
                     (actor or "system")[:80],
-                    (error_message or "")[:500],
+                    redact_sensitive_urls(error_message or "")[:500],
                     utc_now_iso(),
                 ),
             )
@@ -226,7 +219,7 @@ def record_bot_command_log(
                     (response_preview or "")[:300],
                     (ip or "")[:64],
                     max(0, int(duration_ms or 0)),
-                    (error_message or "")[:400],
+                    redact_sensitive_urls(error_message or "")[:400],
                     utc_now_iso(),
                 ),
             )

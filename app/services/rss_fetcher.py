@@ -9,10 +9,10 @@ from datetime import datetime, timezone
 from typing import Any
 
 import feedparser
-import httpx
 
 from app.database import DEFAULT_URGENT_KEYWORDS, db, utc_now_iso
-from app.security import strip_html
+from app.network_policy import safe_async_request
+from app.security import sanitize_http_url, strip_html
 from app.services.activity_logger import record_sync_log
 from app.services.asset_matcher import match_text_against_assets
 from app.services.cve_service import extract_cve_ids, lookup_and_summarize_cve
@@ -51,7 +51,7 @@ def parse_rss_xml(xml_bytes: bytes | str) -> list[dict[str, Any]]:
     entries: list[dict[str, Any]] = []
     for entry in parsed.entries:
         title = strip_html(getattr(entry, "title", "") or "", max_len=400)
-        link = (getattr(entry, "link", "") or "").strip()
+        link = sanitize_http_url(getattr(entry, "link", "") or "")
         if not title:
             continue
         raw_desc = (
@@ -73,11 +73,17 @@ def parse_rss_xml(xml_bytes: bytes | str) -> list[dict[str, Any]]:
 
 
 async def fetch_feed_xml(url: str, timeout: float = 15.0) -> bytes:
-    """Fetch RSS XML over HTTP(S) with graceful handling of gov site SSL/redirects."""
-    async with httpx.AsyncClient(timeout=timeout, follow_redirects=True, headers=RSS_HEADERS) as client:
-        resp = await client.get(url)
-        resp.raise_for_status()
-        return resp.content
+    """Fetch RSS XML over HTTP(S) with SSRF checks, manual redirect validation, and 5MB cap."""
+    resp = await safe_async_request(
+        "GET",
+        url,
+        timeout=timeout,
+        headers=RSS_HEADERS,
+        max_redirects=5,
+        max_bytes=5 * 1024 * 1024,
+    )
+    resp.raise_for_status()
+    return resp.content
 
 
 def _merge_asset_impacts(impact_lists: list[list[dict[str, Any]]]) -> list[dict[str, Any]]:

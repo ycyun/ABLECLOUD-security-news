@@ -5,9 +5,8 @@ import logging
 import re
 from typing import Any
 
-import httpx
-
 from app.database import DEFAULT_OLLAMA_PROMPT, db
+from app.network_policy import OutboundPolicyError, safe_async_request, validate_outbound_url
 from app.services.rpm_parser import normalize_product_name
 
 logger = logging.getLogger(__name__)
@@ -69,12 +68,20 @@ async def list_ollama_models(base_url: str | None = None) -> dict[str, Any]:
     """Query Ollama /api/tags to verify connectivity and return installed model names."""
     url = (base_url or db.get_setting("ollama_base_url", "http://localhost:11434")).rstrip("/")
     try:
-        async with httpx.AsyncClient(timeout=6.0) as client:
-            resp = await client.get(f"{url}/api/tags")
-            resp.raise_for_status()
-            data = resp.json()
-            models = [m.get("name") for m in data.get("models", []) if m.get("name")]
-            return {"ok": True, "url": url, "models": models, "error": ""}
+        target_url = validate_outbound_url(f"{url}/api/tags")
+        resp = await safe_async_request(
+            "GET",
+            target_url,
+            timeout=6.0,
+            max_redirects=5,
+            max_bytes=5 * 1024 * 1024,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        models = [m.get("name") for m in data.get("models", []) if m.get("name")]
+        return {"ok": True, "url": url, "models": models, "error": ""}
+    except (OutboundPolicyError, ValueError) as exc:
+        return {"ok": False, "url": url, "models": [], "error": str(exc)}
     except Exception as exc:
         return {"ok": False, "url": url, "models": [], "error": str(exc)}
 
@@ -95,12 +102,19 @@ async def _call_ollama(prompt: str, timeout: float = 30.0) -> str | None:
         "options": {"temperature": 0.2, "num_predict": 320},
     }
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            resp = await client.post(f"{base_url}/api/generate", json=payload)
-            resp.raise_for_status()
-            data = resp.json()
-            text = (data.get("response") or "").strip()
-            return text or None
+        target_url = validate_outbound_url(f"{base_url}/api/generate")
+        resp = await safe_async_request(
+            "POST",
+            target_url,
+            timeout=timeout,
+            json_body=payload,
+            max_redirects=5,
+            max_bytes=5 * 1024 * 1024,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        text = (data.get("response") or "").strip()
+        return text or None
     except Exception as exc:
         logger.warning("Ollama summarize request failed (%s): %s", model, exc)
         return None

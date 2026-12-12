@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>VulnWatch — 보호나라 · KISA 보안 취약점 알림 봇 & 대시보드</title>
-  <link rel="stylesheet" href="/static/css/styles.css?v=20261212a" />
+  <link rel="stylesheet" href="/static/css/styles.css?v=20261212b" />
 </head>
 <body>
   <!-- Auth Overlay (Setup / Login) -->
@@ -27,6 +27,10 @@
         <label class="field">
           <span>비밀번호</span>
           <input id="auth-password" type="password" required autocomplete="current-password" placeholder="••••••" />
+        </label>
+        <label id="auth-password-confirm-wrap" class="field hidden">
+          <span>비밀번호 확인 (10자 이상)</span>
+          <input id="auth-password-confirm" type="password" autocomplete="new-password" placeholder="비밀번호 재입력" />
         </label>
         <div id="auth-error" class="error-box hidden"></div>
         <button id="auth-submit" type="submit" class="btn btn-primary btn-full">로그인</button>
@@ -67,6 +71,7 @@
         <a class="nav-item" href="/channels" data-tab="channels">
           <span class="nav-icon">🤖</span>
           <span>봇 채널 설정</span>
+          <span id="nav-badge-bot-users" class="nav-badge warn hidden">0</span>
         </a>
         <a class="nav-item" href="/logs" data-tab="logs">
           <span class="nav-icon">📋</span>
@@ -296,6 +301,58 @@
 
         <!-- TAB 5: CHANNELS & BOTS -->
         <section id="tab-channels" class="tab-panel">
+          <div class="card form-stack">
+            <div class="card-header-row" style="margin-bottom:4px">
+              <div>
+                <h3>🔐 봇 명령어 사용자 화이트리스트 & 승인 대기열</h3>
+                <p class="muted small">Telegram(<code>from.id</code>), Discord(<code>author.id</code>), Synology Chat(<code>user_id</code>)에서 명령어를 호출한 미등록 사용자는 <strong>승인 대기(pending)</strong> 상태로 자동 등록되며, 관리자 승인 후 즉시 명령어를 사용할 수 있습니다.</p>
+              </div>
+              <div class="inline-actions">
+                <label class="checkbox-inline">
+                  <input id="bot-whitelist-enabled" type="checkbox" checked />
+                  <span>화이트리스트 제한 활성화</span>
+                </label>
+                <button type="button" id="refresh-bot-users-btn" class="btn btn-secondary btn-sm">새로고침</button>
+              </div>
+            </div>
+
+            <div class="toolbar" style="gap:10px">
+              <div class="filter-pills" id="bot-user-status-pills">
+                <button type="button" class="pill active" data-status="">전체 <span id="bot-cnt-all">(0)</span></button>
+                <button type="button" class="pill" data-status="pending">승인 대기 <span id="bot-cnt-pending">(0)</span></button>
+                <button type="button" class="pill" data-status="approved">승인됨 <span id="bot-cnt-approved">(0)</span></button>
+                <button type="button" class="pill" data-status="blocked">차단됨 <span id="bot-cnt-blocked">(0)</span></button>
+              </div>
+              <div class="toolbar-controls">
+                <select id="bot-user-platform-filter" class="select-input">
+                  <option value="">전체 플랫폼</option>
+                  <option value="telegram">Telegram</option>
+                  <option value="discord">Discord</option>
+                  <option value="synology">Synology Chat</option>
+                </select>
+              </div>
+            </div>
+
+            <form id="bot-user-add-form" class="bot-user-add-form">
+              <select id="bot-add-platform" class="select-input" aria-label="플랫폼">
+                <option value="telegram">Telegram</option>
+                <option value="discord">Discord</option>
+                <option value="synology">Synology Chat</option>
+              </select>
+              <input id="bot-add-user-id" type="text" required maxlength="128" placeholder="사용자 ID (예: 123456789)" />
+              <input id="bot-add-username" type="text" maxlength="120" placeholder="사용자명 / 별칭 (선택)" />
+              <select id="bot-add-status" class="select-input" aria-label="초기 상태">
+                <option value="approved">승인됨 (approved)</option>
+                <option value="pending">승인 대기 (pending)</option>
+                <option value="blocked">차단됨 (blocked)</option>
+              </select>
+              <input id="bot-add-note" type="text" maxlength="500" placeholder="메모 (선택)" />
+              <button type="submit" class="btn btn-primary btn-sm">+ 사용자 ID 추가</button>
+            </form>
+
+            <div id="bot-users-table-wrap" class="table-wrap"></div>
+          </div>
+
           <div class="card info-banner">
             <div>
               <strong>💡 Synology Chat 양방향 명령어 (Outgoing Webhook) 콜백 URL</strong>
@@ -575,20 +632,53 @@
                   <input id="set-auth-enabled" type="checkbox" />
                   <span>웹 대시보드 로그인 인증 활성화</span>
                 </label>
-                <button id="save-auth-toggle-btn" class="btn btn-secondary btn-sm">인증 설정 적용</button>
+                <div class="inline-actions">
+                  <button type="button" id="save-auth-toggle-btn" class="btn btn-secondary btn-sm">인증 설정 적용</button>
+                </div>
               </div>
 
               <form id="change-password-form" class="card form-stack">
                 <h3>🔑 관리자 비밀번호 변경</h3>
                 <label class="field">
                   <span>현재 비밀번호</span>
-                  <input id="pw-current" type="password" required />
+                  <input id="pw-current" type="password" required autocomplete="current-password" />
                 </label>
                 <label class="field">
-                  <span>새 비밀번호 (4자 이상)</span>
-                  <input id="pw-new" type="password" required minlength="4" />
+                  <span>새 비밀번호 (10자 이상)</span>
+                  <input id="pw-new" type="password" required minlength="10" autocomplete="new-password" />
                 </label>
-                <button type="submit" class="btn btn-primary">비밀번호 변경</button>
+                <label class="field">
+                  <span>새 비밀번호 확인</span>
+                  <input id="pw-new-confirm" type="password" required minlength="10" autocomplete="new-password" />
+                </label>
+                <div class="inline-actions" style="justify-content:space-between">
+                  <button type="submit" class="btn btn-primary">비밀번호 변경</button>
+                  <button type="button" id="logout-all-btn" class="btn btn-danger-ghost btn-sm">모든 기기 로그아웃</button>
+                </div>
+              </form>
+
+              <form id="network-policy-form" class="card form-stack">
+                <h3>🛡️ 네트워크 IP / CIDR 차단 정책</h3>
+                <p class="muted small">단일 IP(<code>10.10.0.1</code>) 또는 CIDR(<code>192.168.0.0/24</code>)을 쉼표, 줄바꿈, 또는 대괄호 목록(예: <code>[192.168.0.0/24, 192.168.2.0/24, 10.10.0.1, 211.211.3.4]</code>)으로 입력하세요. 클라우드 메타데이터(<code>169.254.0.0/16</code>)는 항상 차단됩니다.</p>
+                <label class="field">
+                  <span>Outbound SSRF 차단 대역 (<code>outbound_blocked_cidrs</code>)</span>
+                  <textarea id="net-outbound-blocked" rows="2" placeholder="[192.168.0.0/24, 192.168.2.0/24, 10.10.0.1, 211.211.3.4]"></textarea>
+                </label>
+                <label class="field">
+                  <span>Outbound 허용 예외 대역 — 내부 NAS · Ollama 등 (<code>outbound_allowed_cidrs</code>)</span>
+                  <textarea id="net-outbound-allowed" rows="2" placeholder="[192.168.0.0/24, 192.168.2.0/24, 10.10.0.1, 211.211.3.4]"></textarea>
+                </label>
+                <label class="field">
+                  <span>Inbound 웹 접근 차단 IP / CIDR — <code>/api/health</code> 제외 (<code>inbound_blocked_cidrs</code>)</span>
+                  <textarea id="net-inbound-blocked" rows="2" placeholder="[192.168.0.0/24, 192.168.2.0/24, 10.10.0.1, 211.211.3.4]"></textarea>
+                </label>
+                <label class="field">
+                  <span>신뢰할 리버스 프록시 IP / CIDR (<code>trusted_proxy_cidrs</code>)</span>
+                  <textarea id="net-trusted-proxies" rows="2" placeholder="127.0.0.1/32, ::1/128"></textarea>
+                </label>
+                <div class="inline-actions" style="justify-content:flex-end">
+                  <button type="submit" class="btn btn-primary btn-sm">네트워크 정책 저장</button>
+                </div>
               </form>
 
               <div class="card form-stack">
@@ -902,6 +992,6 @@ nginx:1.27.3</pre>
   </div>
 
   <div id="toast-container" class="toast-container"></div>
-  <script src="/static/js/app.js?v=20261212a"></script>
+  <script src="/static/js/app.js?v=20261212b"></script>
 </body>
 </html>

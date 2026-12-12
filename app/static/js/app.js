@@ -16,6 +16,13 @@ const state = {
   selectedAssetProfile: null,
   currentCve: null,
   logTab: "delivery",
+  botWhitelistEnabled: true,
+  botUsers: {
+    items: [],
+    counts: { pending: 0, approved: 0, blocked: 0, total: 0 },
+    statusFilter: "",
+    platformFilter: "",
+  },
 };
 
 const TAB_TITLES = {
@@ -35,6 +42,21 @@ function esc(val) {
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&#39;");
+}
+
+function safeHttpUrl(url) {
+  if (!url) return "#";
+  const raw = String(url).trim();
+  if (!raw) return "#";
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      return parsed.href;
+    }
+  } catch {
+    // Reject invalid or non-http(s) URLs
+  }
+  return "#";
 }
 
 const BROWSER_TIMEZONE = (() => {
@@ -166,8 +188,12 @@ function showToast(message, type = "info") {
 async function api(path, options = {}) {
   const opts = {
     credentials: "same-origin",
-    headers: { "Content-Type": "application/json", ...(options.headers || {}) },
     ...options,
+    headers: {
+      "Content-Type": "application/json",
+      "X-Requested-With": "VulnWatch",
+      ...(options.headers || {}),
+    },
   };
   const res = await fetch(path, opts);
   if (res.status === 401) {
@@ -187,6 +213,7 @@ async function apiUpload(path, formData) {
   const res = await fetch(path, {
     method: "POST",
     credentials: "same-origin",
+    headers: { "X-Requested-With": "VulnWatch" },
     body: formData,
   });
   if (res.status === 401) {
@@ -224,12 +251,37 @@ async function checkAuthAndBoot() {
   if (!state.auth.authenticated) {
     shell.classList.add("hidden");
     overlay.classList.remove("hidden");
-    const isSetup = state.auth.needs_setup;
+    const isSetup = Boolean(state.auth.needs_setup);
     document.getElementById("auth-title").textContent = isSetup ? "초기 관리자 계정 설정" : "관리자 로그인";
     document.getElementById("auth-subtitle").textContent = isSetup
-      ? "최초 실행입니다. 웹 대시보드 보호를 위한 관리자 계정을 생성하세요."
+      ? "최초 실행입니다. 10자 이상의 비밀번호로 관리자 계정을 생성하세요."
       : "VulnWatch 대시보드에 접근하려면 로그인하세요.";
     document.getElementById("auth-submit").textContent = isSetup ? "계정 생성 및 시작" : "로그인";
+
+    const pwInput = document.getElementById("auth-password");
+    const confirmWrap = document.getElementById("auth-password-confirm-wrap");
+    const confirmInput = document.getElementById("auth-password-confirm");
+    if (pwInput) {
+      if (isSetup) {
+        pwInput.setAttribute("minlength", "10");
+        pwInput.autocomplete = "new-password";
+        pwInput.placeholder = "10자 이상 입력";
+      } else {
+        pwInput.removeAttribute("minlength");
+        pwInput.autocomplete = "current-password";
+        pwInput.placeholder = "••••••";
+      }
+    }
+    if (confirmWrap) confirmWrap.classList.toggle("hidden", !isSetup);
+    if (confirmInput) {
+      confirmInput.value = "";
+      confirmInput.required = isSetup;
+      if (isSetup) {
+        confirmInput.setAttribute("minlength", "10");
+      } else {
+        confirmInput.removeAttribute("minlength");
+      }
+    }
     return;
   }
 
@@ -249,17 +301,35 @@ async function handleAuthSubmit(e) {
   errBox.classList.add("hidden");
   const username = document.getElementById("auth-username").value.trim();
   const password = document.getElementById("auth-password").value;
+  if (state.auth.needs_setup) {
+    const passwordConfirm = document.getElementById("auth-password-confirm")?.value || "";
+    if (password.length < 10) {
+      errBox.textContent = "비밀번호는 10자 이상이어야 합니다.";
+      errBox.classList.remove("hidden");
+      return;
+    }
+    if (password !== passwordConfirm) {
+      errBox.textContent = "비밀번호와 비밀번호 확인이 일치하지 않습니다.";
+      errBox.classList.remove("hidden");
+      return;
+    }
+  }
   const endpoint = state.auth.needs_setup ? "/api/auth/setup" : "/api/auth/login";
   try {
     const res = await fetch(endpoint, {
       method: "POST",
       credentials: "same-origin",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        "X-Requested-With": "VulnWatch",
+      },
       body: JSON.stringify({ username, password }),
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "인증에 실패했습니다.");
     document.getElementById("auth-password").value = "";
+    const confirmInput = document.getElementById("auth-password-confirm");
+    if (confirmInput) confirmInput.value = "";
     showToast(state.auth.needs_setup ? "관리자 계정이 생성되었습니다." : "로그인되었습니다.", "ok");
     await checkAuthAndBoot();
   } catch (err) {
@@ -370,7 +440,7 @@ function switchTab(tabName, { updateUrl = true } = {}) {
   if (tabName === "cve") { loadCveList(); pollCveBatchStatus(false); }
   if (tabName === "assets") { loadAssetProfiles(); }
   if (tabName === "feeds") { loadFeeds(); }
-  if (tabName === "channels") { loadChannels(); }
+  if (tabName === "channels") { loadChannels(); loadBotUsers(); }
   if (tabName === "logs") { selectLogSubTab(state.logTab || "delivery", { updateUrl: false }); }
   if (tabName === "settings") { loadSettings(); loadAdminCvePicker(); pollCveBatchStatus(false); }
 }
@@ -381,8 +451,14 @@ async function refreshAllCoreData() {
     loadAssetProfiles(),
     loadFeeds(),
     loadChannels(),
+    loadBotUsers(),
     api("/api/settings").then((s) => {
       if (s?.channel_delivery_defaults) state.deliveryDefaults = s.channel_delivery_defaults;
+      if (typeof s?.bot_whitelist_enabled === "boolean") {
+        state.botWhitelistEnabled = s.bot_whitelist_enabled;
+        const wlEl = document.getElementById("bot-whitelist-enabled");
+        if (wlEl) wlEl.checked = s.bot_whitelist_enabled;
+      }
     }),
   ]);
 }
@@ -462,7 +538,7 @@ async function loadArticles() {
           ${assetBadges}
           <span class="muted small" style="margin-left:auto">${esc(fmtDate(art.published_at))}</span>
         </div>
-        <a class="article-title" href="${esc(art.link)}" target="_blank" rel="noopener noreferrer">${esc(art.title)}</a>
+        <a class="article-title" href="${esc(safeHttpUrl(art.link))}" target="_blank" rel="noopener noreferrer">${esc(art.title)}</a>
         ${art.raw_summary ? `<p class="article-summary">${esc(art.raw_summary.slice(0, 320))}${art.raw_summary.length > 320 ? "…" : ""}</p>` : ""}
         ${impactGroupsBox}
         ${art.ai_summary ? `<div class="ai-box"><div class="ai-box-label">🧠 요약</div>${esc(art.ai_summary)}</div>` : ""}
@@ -471,7 +547,7 @@ async function loadArticles() {
           <div class="inline-actions">
             <button class="btn btn-secondary btn-sm btn-summarize" data-id="${art.id}">🧠 3줄 요약</button>
             <button class="btn btn-secondary btn-sm btn-dispatch" data-id="${art.id}">📤 봇 발송</button>
-            <a class="btn btn-ghost btn-sm" href="${esc(art.link)}" target="_blank" rel="noopener noreferrer">원문 ↗</a>
+            <a class="btn btn-ghost btn-sm" href="${esc(safeHttpUrl(art.link))}" target="_blank" rel="noopener noreferrer">원문 ↗</a>
           </div>
         </div>
       </article>
@@ -584,13 +660,14 @@ function renderCveDetail(d) {
 
   const relatedHtml = (d.related_articles || []).length
     ? d.related_articles.map((a) =>
-        `<li><span class="badge badge-source">${esc(a.source_group)}</span> <a href="${esc(a.link)}" target="_blank" rel="noopener noreferrer">${esc(a.title)}</a> <span class="muted small">(${esc(fmtDate(a.published_at))})</span></li>`
+        `<li><span class="badge badge-source">${esc(a.source_group)}</span> <a href="${esc(safeHttpUrl(a.link))}" target="_blank" rel="noopener noreferrer">${esc(a.title)}</a> <span class="muted small">(${esc(fmtDate(a.published_at))})</span></li>`
       ).join("")
     : `<li class="muted small">수집된 보호나라·KNVD·KISA 공지 중 일치 항목 없음</li>`;
 
-  const refsHtml = (d.references || []).slice(0, 6).map((u) =>
-    `<li><a href="${esc(u)}" target="_blank" rel="noopener noreferrer">${esc(u)}</a></li>`
-  ).join("");
+  const refsHtml = (d.references || []).slice(0, 6).map((u) => {
+    const safeRef = safeHttpUrl(u);
+    return `<li><a href="${esc(safeRef)}" target="_blank" rel="noopener noreferrer">${esc(u)}</a></li>`;
+  }).join("");
 
   container.innerHTML = `
     <div class="cve-detail-card">
@@ -611,7 +688,7 @@ function renderCveDetail(d) {
         <div class="inline-actions">
           <button id="cve-refresh-btn" class="btn btn-secondary btn-sm">⟳ 새로고침 · AI 재요약</button>
           <button id="cve-share-btn" class="btn btn-primary btn-sm">📤 봇 채널로 공유</button>
-          <a class="btn btn-ghost btn-sm" href="${esc(d.nvd_url)}" target="_blank" rel="noopener noreferrer">NVD 원문 ↗</a>
+          <a class="btn btn-ghost btn-sm" href="${esc(safeHttpUrl(d.nvd_url))}" target="_blank" rel="noopener noreferrer">NVD 원문 ↗</a>
         </div>
       </div>
 
@@ -1091,7 +1168,7 @@ async function loadFeeds() {
             <td><span class="badge badge-source">${esc(f.source_group)}</span></td>
             <td>
               <div><strong>${esc(f.name)}</strong></div>
-              <div class="muted small" style="word-break:break-all">${esc(f.url)}</div>
+              <div class="muted small" style="word-break:break-all">${esc(safeHttpUrl(f.url))}</div>
               ${f.last_error ? `<div class="small" style="color:var(--danger)">${esc(f.last_error.slice(0, 120))}</div>` : ""}
             </td>
             <td>${f.article_count}건</td>
@@ -1297,6 +1374,172 @@ function openChannelModal(ch = null) {
   document.getElementById("channel-modal").classList.remove("hidden");
 }
 
+// ---------- Bot Users Whitelist & Approval Queue ----------
+const BOT_STATUS_META = {
+  pending: { label: "승인 대기", cls: "badge-warn" },
+  approved: { label: "승인됨", cls: "badge-ok" },
+  blocked: { label: "차단됨", cls: "badge-urgent" },
+};
+
+function updateBotUserNavBadge(pendingCount) {
+  const badge = document.getElementById("nav-badge-bot-users");
+  if (!badge) return;
+  const count = Number(pendingCount || 0);
+  badge.textContent = String(count);
+  badge.classList.toggle("hidden", count <= 0);
+}
+
+function updateBotUserCountsUI(counts) {
+  const c = counts || { pending: 0, approved: 0, blocked: 0, total: 0 };
+  const setTxt = (id, val) => {
+    const el = document.getElementById(id);
+    if (el) el.textContent = `(${val})`;
+  };
+  setTxt("bot-cnt-all", c.total ?? 0);
+  setTxt("bot-cnt-pending", c.pending ?? 0);
+  setTxt("bot-cnt-approved", c.approved ?? 0);
+  setTxt("bot-cnt-blocked", c.blocked ?? 0);
+  updateBotUserNavBadge(c.pending ?? 0);
+}
+
+function renderBotUsersTable() {
+  const wrap = document.getElementById("bot-users-table-wrap");
+  if (!wrap) return;
+  const items = state.botUsers.items || [];
+  if (!items.length) {
+    wrap.innerHTML = `<div class="empty-state" style="padding:20px 14px">조건에 해당하는 봇 명령어 사용자가 없습니다. 미등록 사용자가 봇에 명령어를 보내면 자동으로 <strong>승인 대기</strong> 목록에 등록됩니다.</div>`;
+    return;
+  }
+
+  wrap.innerHTML = `
+    <table>
+      <thead>
+        <tr>
+          <th>플랫폼</th>
+          <th>사용자 ID</th>
+          <th>사용자명 / 표시 이름</th>
+          <th>최근 명령어 · 채널</th>
+          <th>시도 · 최근 접속</th>
+          <th>상태</th>
+          <th>메모</th>
+          <th>작업</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${items.map((u) => {
+          const st = BOT_STATUS_META[u.status] || { label: u.status, cls: "badge-muted" };
+          const nameParts = [u.username ? `@${u.username}` : "", u.display_name || ""].filter(Boolean).join(" / ");
+          return `
+            <tr data-bot-user-id="${u.id}">
+              <td><span class="badge badge-source">${PLATFORM_LABELS[u.platform] || esc(u.platform)}</span></td>
+              <td><code>${esc(u.user_id)}</code></td>
+              <td class="small">${nameParts ? esc(nameParts) : `<span class="muted">-</span>`}</td>
+              <td class="small">
+                ${u.last_command ? `<code>${esc(u.last_command)}</code>` : `<span class="muted">-</span>`}
+                ${u.last_channel_ref ? `<div class="muted small">${esc(u.last_channel_ref)}</div>` : ""}
+              </td>
+              <td class="small muted">
+                <div>${u.attempt_count ?? 0}회</div>
+                <div>${esc(fmtDate(u.last_seen_at))}</div>
+              </td>
+              <td><span class="badge ${st.cls}">${esc(st.label)}</span></td>
+              <td class="small">${u.note ? esc(u.note) : `<span class="muted">-</span>`}</td>
+              <td>
+                <div class="inline-actions">
+                  ${u.status !== "approved" ? `<button type="button" class="btn btn-primary btn-sm btn-bot-approve" data-id="${u.id}">승인</button>` : ""}
+                  ${u.status !== "blocked" ? `<button type="button" class="btn btn-secondary btn-sm btn-bot-block" data-id="${u.id}">차단</button>` : ""}
+                  <button type="button" class="btn btn-secondary btn-sm btn-bot-note" data-id="${u.id}" data-note="${esc(u.note || "")}">메모</button>
+                  <button type="button" class="btn btn-danger-ghost btn-sm btn-bot-del" data-id="${u.id}" data-uid="${esc(u.user_id)}">삭제</button>
+                </div>
+              </td>
+            </tr>
+          `;
+        }).join("")}
+      </tbody>
+    </table>
+  `;
+
+  wrap.querySelectorAll(".btn-bot-approve").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      btn.disabled = true;
+      try {
+        await api(`/api/bot-users/${btn.dataset.id}`, {
+          method: "PATCH",
+          body: JSON.stringify({ status: "approved" }),
+        });
+        showToast("봇 사용자를 승인했습니다. 즉시 명령어 실행이 허용됩니다.", "ok");
+        await loadBotUsers();
+      } catch (err) {
+        showToast(err.message, "error");
+        btn.disabled = false;
+      }
+    });
+  });
+
+  wrap.querySelectorAll(".btn-bot-block").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      btn.disabled = true;
+      try {
+        await api(`/api/bot-users/${btn.dataset.id}`, {
+          method: "PATCH",
+          body: JSON.stringify({ status: "blocked" }),
+        });
+        showToast("봇 사용자를 차단했습니다.", "ok");
+        await loadBotUsers();
+      } catch (err) {
+        showToast(err.message, "error");
+        btn.disabled = false;
+      }
+    });
+  });
+
+  wrap.querySelectorAll(".btn-bot-note").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const nextNote = prompt("관리자 메모를 입력하세요:", btn.dataset.note || "");
+      if (nextNote === null) return;
+      try {
+        await api(`/api/bot-users/${btn.dataset.id}`, {
+          method: "PATCH",
+          body: JSON.stringify({ note: nextNote }),
+        });
+        showToast("메모가 저장되었습니다.", "ok");
+        await loadBotUsers();
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    });
+  });
+
+  wrap.querySelectorAll(".btn-bot-del").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      if (!confirm(`봇 사용자 '${btn.dataset.uid || btn.dataset.id}'를 목록에서 삭제할까요?`)) return;
+      try {
+        await api(`/api/bot-users/${btn.dataset.id}`, { method: "DELETE" });
+        showToast("봇 사용자가 삭제되었습니다.", "ok");
+        await loadBotUsers();
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    });
+  });
+}
+
+async function loadBotUsers() {
+  try {
+    const p = new URLSearchParams();
+    if (state.botUsers.statusFilter) p.set("status", state.botUsers.statusFilter);
+    if (state.botUsers.platformFilter) p.set("platform", state.botUsers.platformFilter);
+    const qs = p.toString();
+    const res = await api(`/api/bot-users${qs ? `?${qs}` : ""}`);
+    state.botUsers.items = res.items || [];
+    state.botUsers.counts = res.counts || { pending: 0, approved: 0, blocked: 0, total: 0 };
+    updateBotUserCountsUI(state.botUsers.counts);
+    renderBotUsersTable();
+  } catch (err) {
+    console.error("loadBotUsers error:", err);
+  }
+}
+
 // ---------- Unified Logs Center ----------
 const LOG_TAB_META = {
   delivery: {
@@ -1352,6 +1595,7 @@ const LOG_TAB_META = {
       { value: "", label: "전체 이벤트" },
       { value: "login", label: "로그인" },
       { value: "logout", label: "로그아웃" },
+      { value: "logout_all", label: "모든 기기 로그아웃" },
       { value: "setup", label: "초기 계정 설정" },
       { value: "change_password", label: "비밀번호 변경" },
     ],
@@ -1474,6 +1718,7 @@ function formatTriggerLabel(t) {
 function formatAuthEventLabel(ev) {
   if (ev === "login") return "로그인";
   if (ev === "logout") return "로그아웃";
+  if (ev === "logout_all") return "모든 기기 로그아웃";
   if (ev === "setup") return "초기 설정";
   if (ev === "change_password") return "비밀번호 변경";
   return ev || "-";
@@ -1790,6 +2035,19 @@ async function loadSettings() {
   document.getElementById("set-ollama-auto-mode").value = s.ollama_auto_mode;
   document.getElementById("set-ollama-prompt").value = s.ollama_prompt;
   document.getElementById("set-auth-enabled").checked = s.auth_enabled;
+  const wlEl = document.getElementById("bot-whitelist-enabled");
+  if (wlEl) wlEl.checked = s.bot_whitelist_enabled !== false;
+  state.botWhitelistEnabled = s.bot_whitelist_enabled !== false;
+
+  const setVal = (id, val) => {
+    const el = document.getElementById(id);
+    if (el) el.value = val ?? "";
+  };
+  setVal("net-outbound-blocked", s.outbound_blocked_cidrs || "");
+  setVal("net-outbound-allowed", s.outbound_allowed_cidrs || "");
+  setVal("net-inbound-blocked", s.inbound_blocked_cidrs || "");
+  setVal("net-trusted-proxies", s.trusted_proxy_cidrs || "");
+
   if (s.channel_delivery_defaults) {
     state.deliveryDefaults = s.channel_delivery_defaults;
     populatePlatformDeliveryInputs(s.channel_delivery_defaults);
@@ -1834,7 +2092,11 @@ function bindEvents() {
   on("theme-toggle", "click", toggleTheme);
   on("auth-form", "submit", handleAuthSubmit);
   on("logout-btn", "click", async () => {
-    await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin" });
+    await fetch("/api/auth/logout", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "X-Requested-With": "VulnWatch" },
+    });
     await checkAuthAndBoot();
   });
 
@@ -2081,6 +2343,71 @@ function bindEvents() {
     }
   });
 
+  // Bot Users Whitelist & Approval Queue
+  on("bot-whitelist-enabled", "change", async (e) => {
+    const el = e.currentTarget;
+    const enabled = Boolean(el.checked);
+    el.disabled = true;
+    try {
+      const updated = await api("/api/settings", {
+        method: "PUT",
+        body: JSON.stringify({ bot_whitelist_enabled: enabled }),
+      });
+      state.botWhitelistEnabled = updated.bot_whitelist_enabled !== false;
+      el.checked = state.botWhitelistEnabled;
+      showToast(
+        state.botWhitelistEnabled
+          ? "봇 명령어 사용자 화이트리스트가 활성화되었습니다."
+          : "봇 명령어 사용자 화이트리스트 제한이 비활성화되었습니다.",
+        "ok",
+      );
+    } catch (err) {
+      el.checked = !enabled;
+      showToast(err.message, "error");
+    } finally {
+      el.disabled = false;
+    }
+  });
+  document.querySelectorAll("#bot-user-status-pills .pill").forEach((pill) => {
+    pill.addEventListener("click", () => {
+      document.querySelectorAll("#bot-user-status-pills .pill").forEach((x) => x.classList.remove("active"));
+      pill.classList.add("active");
+      state.botUsers.statusFilter = pill.dataset.status || "";
+      loadBotUsers();
+    });
+  });
+  on("bot-user-platform-filter", "change", (e) => {
+    state.botUsers.platformFilter = e.target.value || "";
+    loadBotUsers();
+  });
+  on("refresh-bot-users-btn", "click", loadBotUsers);
+  on("bot-user-add-form", "submit", async (e) => {
+    e.preventDefault();
+    const payload = {
+      platform: document.getElementById("bot-add-platform").value,
+      user_id: document.getElementById("bot-add-user-id").value.trim(),
+      username: document.getElementById("bot-add-username").value.trim(),
+      status: document.getElementById("bot-add-status").value,
+      note: document.getElementById("bot-add-note").value.trim(),
+    };
+    if (!payload.user_id) {
+      showToast("사용자 ID를 입력해 주세요.", "error");
+      return;
+    }
+    try {
+      await api("/api/bot-users", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      document.getElementById("bot-user-add-form").reset();
+      document.getElementById("bot-add-status").value = "approved";
+      showToast("봇 사용자가 등록되었습니다.", "ok");
+      await loadBotUsers();
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  });
+
   // Channels modal
   on("open-add-channel-btn", "click", () => openChannelModal(null));
   on("ch-platform", "change", (e) => togglePlatformFields(e.target.value));
@@ -2256,25 +2583,82 @@ function bindEvents() {
     }
   });
   on("save-auth-toggle-btn", "click", async () => {
-    await api("/api/settings", {
-      method: "PUT",
-      body: JSON.stringify({ auth_enabled: document.getElementById("set-auth-enabled").checked }),
-    });
-    showToast("대시보드 인증 설정이 적용되었습니다.", "ok");
-    await checkAuthAndBoot();
+    const authCheckbox = document.getElementById("set-auth-enabled");
+    const nextEnabled = Boolean(authCheckbox?.checked);
+    if (!nextEnabled) {
+      const ok = confirm(
+        "대시보드 로그인 인증을 비활성화하면 네트워크 접근이 가능한 누구나 관리자 설정과 봇 자격 증명에 접근할 수 있습니다. 정말 비활성화할까요?",
+      );
+      if (!ok) {
+        if (authCheckbox) authCheckbox.checked = Boolean(state.auth.auth_enabled);
+        return;
+      }
+    }
+    try {
+      await api("/api/settings", {
+        method: "PUT",
+        body: JSON.stringify({ auth_enabled: nextEnabled }),
+      });
+      showToast("대시보드 인증 설정이 적용되었습니다.", "ok");
+      await checkAuthAndBoot();
+    } catch (err) {
+      showToast(err.message, "error");
+    }
   });
   on("change-password-form", "submit", async (e) => {
     e.preventDefault();
+    const currentPassword = document.getElementById("pw-current").value;
+    const newPassword = document.getElementById("pw-new").value;
+    const confirmPassword = document.getElementById("pw-new-confirm")?.value || "";
+    if (newPassword.length < 10) {
+      showToast("새 비밀번호는 10자 이상이어야 합니다.", "error");
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      showToast("새 비밀번호와 비밀번호 확인이 일치하지 않습니다.", "error");
+      return;
+    }
     try {
       await api("/api/auth/change-password", {
         method: "POST",
         body: JSON.stringify({
-          current_password: document.getElementById("pw-current").value,
-          new_password: document.getElementById("pw-new").value,
+          current_password: currentPassword,
+          new_password: newPassword,
         }),
       });
       document.getElementById("change-password-form").reset();
       showToast("비밀번호가 변경되었습니다.", "ok");
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  });
+  on("logout-all-btn", "click", async () => {
+    try {
+      await api("/api/auth/logout-all", { method: "POST" });
+      showToast("모든 기기에서 로그아웃되었습니다.", "ok");
+      await checkAuthAndBoot();
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  });
+  on("network-policy-form", "submit", async (e) => {
+    e.preventDefault();
+    const payload = {
+      outbound_blocked_cidrs: document.getElementById("net-outbound-blocked").value,
+      outbound_allowed_cidrs: document.getElementById("net-outbound-allowed").value,
+      inbound_blocked_cidrs: document.getElementById("net-inbound-blocked").value,
+      trusted_proxy_cidrs: document.getElementById("net-trusted-proxies").value,
+    };
+    try {
+      const updated = await api("/api/settings", {
+        method: "PUT",
+        body: JSON.stringify(payload),
+      });
+      document.getElementById("net-outbound-blocked").value = updated.outbound_blocked_cidrs || "";
+      document.getElementById("net-outbound-allowed").value = updated.outbound_allowed_cidrs || "";
+      document.getElementById("net-inbound-blocked").value = updated.inbound_blocked_cidrs || "";
+      document.getElementById("net-trusted-proxies").value = updated.trusted_proxy_cidrs || "";
+      showToast("네트워크 IP / CIDR 차단 정책이 저장되었습니다.", "ok");
     } catch (err) {
       showToast(err.message, "error");
     }

@@ -4,6 +4,7 @@ import logging
 from typing import Any
 
 from app.database import db, utc_now_iso
+from app.security import decrypt_secret_safe, redact_sensitive_urls
 from app.services.delivery_policy import resolve_channel_delivery_policy
 from app.services.filter_service import should_notify_channel
 from app.services.notifiers.discord_bot import (
@@ -24,6 +25,8 @@ from app.services.notifiers.telegram import (
 
 logger = logging.getLogger(__name__)
 
+SECRET_CONFIG_KEYS = ("bot_token", "webhook_url", "outgoing_token")
+
 
 def _record_delivery_log(
     article_id: int | None,
@@ -32,6 +35,7 @@ def _record_delivery_log(
     status: str,
     error_message: str = "",
 ) -> None:
+    safe_error = redact_sensitive_urls(error_message or "")[:500]
     with db.connection() as conn:
         conn.execute(
             """
@@ -46,7 +50,7 @@ def _record_delivery_log(
                 channel.get("platform", ""),
                 target_title[:300],
                 status,
-                error_message[:500],
+                safe_error,
                 utc_now_iso(),
             ),
         )
@@ -57,7 +61,12 @@ def _hydrate_channel(row: Any) -> dict[str, Any]:
     d["enabled"] = bool(d.get("enabled"))
     d["notify_urgent_only"] = bool(d.get("notify_urgent_only"))
     d["notify_asset_only"] = bool(d.get("notify_asset_only"))
-    d["config"] = db.parse_json_field(d.get("config_json"), {})
+    cfg = db.parse_json_field(d.get("config_json"), {})
+    if isinstance(cfg, dict):
+        for sk in SECRET_CONFIG_KEYS:
+            if isinstance(cfg.get(sk), str) and cfg[sk]:
+                cfg[sk] = decrypt_secret_safe(cfg[sk])
+    d["config"] = cfg
     d["feed_ids"] = db.parse_json_field(d.get("feed_ids_json"), [])
     d["asset_tags"] = db.parse_json_field(d.get("asset_tags_json"), [])
     return d
@@ -121,7 +130,7 @@ async def send_article_to_channel(article: dict[str, Any], channel: dict[str, An
         _record_delivery_log(article.get("id"), channel, title, "sent")
         return {"channel_id": channel["id"], "channel_name": channel["name"], "platform": platform, "status": "sent"}
     except Exception as exc:
-        err = str(exc)
+        err = redact_sensitive_urls(str(exc))
         logger.warning("Delivery failed [%s / %s]: %s", platform, channel["name"], err)
         _record_delivery_log(article.get("id"), channel, title, "failed", err)
         return {
@@ -209,7 +218,7 @@ async def dispatch_cve_report(cve_data: dict[str, Any], channel_ids: list[int] |
             _record_delivery_log(None, ch, f"[CVE 리포트] {cve_id}", "sent")
             results.append({"channel_id": ch["id"], "channel_name": ch["name"], "platform": platform, "status": "sent"})
         except Exception as exc:
-            err = str(exc)
+            err = redact_sensitive_urls(str(exc))
             _record_delivery_log(None, ch, f"[CVE 리포트] {cve_id}", "failed", err)
             results.append(
                 {

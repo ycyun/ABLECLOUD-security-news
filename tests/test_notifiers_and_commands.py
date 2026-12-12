@@ -76,7 +76,9 @@ def test_cve_report_highlights_korean_advisories():
 
 
 @pytest.mark.asyncio
-async def test_bot_commands_and_synology_outgoing_webhook(client, monkeypatch):
+async def test_bot_commands_and_synology_outgoing_webhook(client, isolated_db, monkeypatch):
+    # Legacy command test runs with whitelist disabled (whitelist enforcement is tested in test_security_hardening.py)
+    isolated_db.set_setting("bot_whitelist_enabled", "false")
     # Register a Synology channel with outgoing_token
     ch_res = client.post(
         "/api/channels",
