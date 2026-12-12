@@ -392,10 +392,19 @@ class Database:
                         (feed["name"], feed["source_group"], feed["url"], feed["enabled"], now),
                     )
 
+            had_urgent_asset_setting = (
+                conn.execute(
+                    "SELECT 1 FROM app_settings WHERE key = 'urgent_require_asset_match'"
+                ).fetchone()
+                is not None
+            )
+            existing_articles_cnt = conn.execute("SELECT COUNT(*) AS cnt FROM articles").fetchone()["cnt"]
+
             # Seed default settings
             defaults = {
                 "poll_interval_minutes": str(settings.poll_interval_minutes),
                 "urgent_keywords": DEFAULT_URGENT_KEYWORDS,
+                "urgent_require_asset_match": "true",
                 "auth_enabled": "true" if settings.auth_enabled else "false",
                 "ollama_enabled": "true" if settings.ollama_enabled else "false",
                 "ollama_base_url": settings.ollama_base_url,
@@ -468,6 +477,10 @@ class Database:
                         "INSERT INTO users (username, password_hash, salt, token_version, created_at) VALUES (?, ?, ?, 1, ?)",
                         (settings.admin_username, pw_hash, salt, now),
                     )
+        if not had_urgent_asset_setting and existing_articles_cnt > 0:
+            from app.services.asset_matcher import rescan_all_articles
+
+            rescan_all_articles()
         self.bump_cve_cache_version()
 
     # ---------- Settings helpers ----------

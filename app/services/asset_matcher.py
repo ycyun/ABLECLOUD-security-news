@@ -5,7 +5,12 @@ import json
 import re
 from typing import Any
 
-from app.database import db
+from app.database import DEFAULT_URGENT_KEYWORDS, db
+from app.services.filter_service import (
+    detect_urgent_keywords,
+    evaluate_article_urgency,
+    is_high_or_critical_cve,
+)
 from app.services.rpm_parser import IGNORED_PRODUCTS, get_search_terms, normalize_product_name
 
 _VER_TOKEN_RE = re.compile(r"\d+|[a-zA-Z]+")
@@ -861,12 +866,18 @@ def format_asset_impact_summary(affected_assets: list[dict[str, Any]]) -> str:
 
 
 def rescan_all_articles() -> dict[str, int]:
-    """Re-evaluate affected_assets_json on all stored articles against current asset profiles,
-    preserving precision cve_cache structured CPE version-range matches."""
+    """Re-evaluate affected_assets_json, matched_keywords, and is_urgent on all stored articles
+    against current asset profiles and urgency policy, preserving precision cve_cache CPE matches."""
     profiles = _load_enabled_profiles()
     total = 0
     matched_count = 0
+    urgent_count = 0
     with db.connection() as conn:
+        kw_row = conn.execute("SELECT value FROM app_settings WHERE key = 'urgent_keywords'").fetchone()
+        urgent_kw_csv = kw_row["value"] if kw_row else DEFAULT_URGENT_KEYWORDS
+        req_row = conn.execute("SELECT value FROM app_settings WHERE key = 'urgent_require_asset_match'").fetchone()
+        require_asset_match = (req_row["value"] if req_row else "true").lower() == "true"
+
         rows = conn.execute("SELECT id, title, raw_summary, cve_ids FROM articles").fetchall()
         cache_rows = conn.execute("SELECT * FROM cve_cache").fetchall()
         cache_by_cve: dict[str, dict[str, Any]] = {}
@@ -881,19 +892,25 @@ def rescan_all_articles() -> dict[str, int]:
 
         total = len(rows)
         for row in rows:
+            title_str = row["title"] or ""
+            summary_str = row["raw_summary"] or ""
             art_dict = {
                 "id": row["id"],
-                "title": row["title"],
-                "raw_summary": row["raw_summary"],
+                "title": title_str,
+                "raw_summary": summary_str,
             }
+            has_urgent_kw, matched_kws = detect_urgent_keywords(title_str, summary_str, urgent_kw_csv)
             cve_list = [c.strip().upper() for c in (row["cve_ids"] or "").split(",") if c.strip()]
             cve_impact_lists: list[list[dict[str, Any]]] = []
             any_structured_cpe = False
+            has_high_cvss = False
 
             for cid in cve_list:
                 cached_cve = cache_by_cve.get(cid)
                 if cached_cve is None:
                     continue
+                if is_high_or_critical_cve(cached_cve):
+                    has_high_cvss = True
                 cve_impacts = match_cve_against_assets(
                     cached_cve,
                     related_articles=[art_dict],
@@ -906,21 +923,35 @@ def rescan_all_articles() -> dict[str, int]:
                 impacts = merge_asset_impacts(cve_impact_lists)
             elif cve_impact_lists:
                 text_impacts = match_text_against_assets(
-                    f"{row['title']}\n{row['raw_summary']}",
+                    f"{title_str}\n{summary_str}",
                     profiles=profiles,
                 )
                 impacts = merge_asset_impacts([*cve_impact_lists, text_impacts])
             else:
                 impacts = match_text_against_assets(
-                    f"{row['title']}\n{row['raw_summary']}",
+                    f"{title_str}\n{summary_str}",
                     profiles=profiles,
                 )
 
+            is_urgent = evaluate_article_urgency(
+                has_urgent_keyword=has_urgent_kw,
+                has_high_cvss=has_high_cvss,
+                affected_assets=impacts,
+                require_asset_match=require_asset_match,
+            )
+
             if impacts:
                 matched_count += 1
+            if is_urgent:
+                urgent_count += 1
             conn.execute(
-                "UPDATE articles SET affected_assets_json = ? WHERE id = ?",
-                (json.dumps(impacts, ensure_ascii=False), row["id"]),
+                "UPDATE articles SET affected_assets_json = ?, is_urgent = ?, matched_keywords = ? WHERE id = ?",
+                (
+                    json.dumps(impacts, ensure_ascii=False),
+                    1 if is_urgent else 0,
+                    ", ".join(matched_kws),
+                    row["id"],
+                ),
             )
     db.bump_cve_cache_version()
-    return {"total_scanned": total, "matched_articles": matched_count}
+    return {"total_scanned": total, "matched_articles": matched_count, "urgent_articles": urgent_count}

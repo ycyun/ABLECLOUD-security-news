@@ -28,8 +28,10 @@ from app.services.asset_matcher import (
     is_git_commit_hash,
     is_git_cpe_entry,
     match_cve_against_assets,
+    rescan_all_articles,
 )
 from app.services.delivery_policy import parse_retry_after_header
+from app.services.filter_service import evaluate_article_urgency, is_high_or_critical_cve
 from app.services.pattern_matcher import build_search_query_matcher
 from app.services.rpm_parser import PRODUCT_ALIASES, normalize_product_name
 from app.services.summarizer import extract_affected_products_with_ai, summarize_cve
@@ -830,7 +832,8 @@ def _get_cve_list_fingerprint(conn: Any) -> tuple[Any, ...]:
             (SELECT COALESCE(MAX(updated_at), '') FROM asset_profiles) AS prof_max_upd,
             (SELECT COUNT(*) FROM asset_packages) AS pkg_cnt,
             (SELECT COUNT(*) FROM cve_asset_triage) AS tri_cnt,
-            (SELECT COALESCE(MAX(updated_at), '') FROM cve_asset_triage) AS tri_max_upd
+            (SELECT COALESCE(MAX(updated_at), '') FROM cve_asset_triage) AS tri_max_upd,
+            (SELECT COALESCE(value, 'true') FROM app_settings WHERE key = 'urgent_require_asset_match') AS urgent_req_asset
         """
     ).fetchone()
     return tuple(row) if row is not None else ()
@@ -873,6 +876,10 @@ def list_detected_cves(
                 base_items = _DETECTED_CVE_CACHE["items"]
 
         if base_items is None:
+            req_row = conn.execute(
+                "SELECT value FROM app_settings WHERE key = 'urgent_require_asset_match'"
+            ).fetchone()
+            require_asset_match = (req_row["value"] if req_row else "true").lower() == "true"
             rows = conn.execute(
                 """
                 SELECT a.id, a.title, a.link, a.raw_summary, a.published_at, a.cve_ids, a.is_urgent,
@@ -977,6 +984,7 @@ def list_detected_cves(
             if not pkg_names:
                 pkg_names = _infer_packages_from_title(cr["description"] or "")
 
+            high_cvss = is_high_or_critical_cve(cached_dict)
             if cid not in grouped:
                 grouped[cid] = {
                     "cve_id": cid,
@@ -986,7 +994,12 @@ def list_detected_cves(
                     "source_groups": [cr["source"] or "NVD/CVE"],
                     "affected_tags": live_tags,
                     "affected_packages": pkg_names[:6],
-                    "is_urgent": (cr["cvss_severity"] in {"CRITICAL", "HIGH"}),
+                    "is_urgent": evaluate_article_urgency(
+                        has_urgent_keyword=False,
+                        has_high_cvss=high_cvss,
+                        affected_assets=live_impacts,
+                        require_asset_match=require_asset_match,
+                    ),
                     "cvss_score": cr["cvss_score"],
                     "cvss_severity": cr["cvss_severity"] or "UNKNOWN",
                     "has_summary": bool(cr["ai_summary"]),
@@ -996,6 +1009,10 @@ def list_detected_cves(
                 grouped[cid]["cvss_severity"] = cr["cvss_severity"] or "UNKNOWN"
                 grouped[cid]["has_summary"] = bool(cr["ai_summary"])
                 grouped[cid]["affected_tags"] = live_tags
+                if require_asset_match and not live_tags:
+                    grouped[cid]["is_urgent"] = False
+                elif high_cvss and (bool(live_tags) or not require_asset_match):
+                    grouped[cid]["is_urgent"] = True
                 if pkg_names:
                     grouped[cid]["affected_packages"] = pkg_names[:6]
 
@@ -1364,6 +1381,11 @@ class CveBatchManager:
         except asyncio.CancelledError:
             self._state["last_error"] = "사용자에 의해 작업이 중지되었습니다."
         finally:
+            if self._state.get("succeeded", 0) > 0:
+                try:
+                    await asyncio.to_thread(rescan_all_articles)
+                except Exception as exc:
+                    logger.warning("Post-batch article rescan failed: %s", exc)
             self._state["running"] = False
             self._state["current_cve"] = ""
             self._state["finished_at"] = utc_now_iso()
