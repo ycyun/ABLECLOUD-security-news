@@ -3,8 +3,38 @@ const state = {
   auth: { auth_enabled: true, needs_setup: false, authenticated: false, username: null },
   tab: "dashboard",
   articles: { page: 1, page_size: 15, source_group: "", search: "", urgent_only: false, asset_tag: "", asset_impacted_only: false },
-  cveFilter: { asset_tag: "", asset_impacted_only: false },
+  cveFilter: {
+    asset_tag: "",
+    asset_impacted_only: false,
+    severity: "",
+    triage: "",
+    hide_resolved: false,
+    sort: "latest",
+    page: 1,
+    page_size: 25,
+    total: 0,
+  },
   cveItems: [],
+  selectedCveIds: new Set(),
+  cveDetailHideResolved: false,
+  triageModal: {
+    cveIds: [],
+    scope: "impacted_only",
+    mode: "auto",
+    pattern: "",
+    candidates: [],
+    matchedTags: [],
+    selectedTags: new Set(),
+    resolvedMode: "auto",
+    error: "",
+  },
+  dispatchModal: {
+    type: "article",
+    id: null,
+    cveId: "",
+    label: "",
+  },
+  modalStack: [],
   feeds: [],
   channels: [],
   deliveryDefaults: {
@@ -144,20 +174,59 @@ function isPlainLeftClick(e) {
   return e.button === 0 && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey;
 }
 
-function renderImpactGroupsHtml(groups) {
+const TRIAGE_STATUS_META = {
+  open: { label: "미확인", cls: "badge-triage-open" },
+  in_progress: { label: "조치 중", cls: "badge-triage-in_progress" },
+  patched: { label: "패치 완료", cls: "badge-triage-patched" },
+  backported: { label: "백포트", cls: "badge-triage-backported" },
+  accepted_risk: { label: "위험 수용", cls: "badge-triage-accepted_risk" },
+  false_positive: { label: "오탐", cls: "badge-triage-false_positive" },
+  resolved: { label: "조치 완료", cls: "badge-triage-resolved" },
+  partial: { label: "부분 조치", cls: "badge-triage-partial" },
+  none: { label: "해당없음", cls: "badge-triage-none" },
+};
+
+const TRIAGE_RESOLVED_STATUSES = new Set(["patched", "backported", "accepted_risk", "false_positive"]);
+
+function renderTriageBadge(status, note = "", updatedBy = "") {
+  const key = TRIAGE_STATUS_META[status] ? status : "open";
+  const meta = TRIAGE_STATUS_META[key];
+  const titleParts = [];
+  if (note) titleParts.push(`메모: ${note}`);
+  if (updatedBy) titleParts.push(`담당: ${updatedBy}`);
+  const titleAttr = titleParts.length ? ` title="${esc(titleParts.join(" · "))}"` : "";
+  return `<span class="badge ${meta.cls}"${titleAttr}>${esc(meta.label)}</span>`;
+}
+
+function renderImpactGroupsHtml(groups, options = {}) {
   if (!groups || !groups.length) return "";
-  return groups.map((g) => {
-    const lines = (g.entries || []).map((e) => {
+  const { showTriage = false, hideResolved = false } = options;
+  const blocks = [];
+  for (const g of groups) {
+    const entries = (g.entries || []).filter((e) => {
+      if (!hideResolved) return true;
+      const st = e.triage_status || "open";
+      return !TRIAGE_RESOLVED_STATUSES.has(st);
+    });
+    if (!entries.length) continue;
+    const lines = entries.map((e) => {
       const rangePart = e.version_inequality ? ` <span class="muted">(${esc(e.version_inequality)})</span>` : "";
-      return `<div class="impact-entry-line"><strong>${esc(e.tag)}</strong>: <code>${esc(e.package)}</code> 사용중${rangePart}</div>`;
+      const triagePart = (showTriage || e.triage_status)
+        ? ` ${renderTriageBadge(e.triage_status || "open", e.triage_note || "", e.triage_updated_by || "")}`
+        : "";
+      const notePart = (showTriage && e.triage_note)
+        ? ` <span class="muted small">(${esc(e.triage_note.slice(0, 60))}${e.triage_note.length > 60 ? "…" : ""})</span>`
+        : "";
+      return `<div class="impact-entry-line"><strong>${esc(e.tag)}</strong>: <code>${esc(e.package)}</code> 사용중${rangePart}${triagePart}${notePart}</div>`;
     }).join("");
-    return `
+    blocks.push(`
       <div class="impact-group">
         ${lines}
         <div class="impact-advice">→ ${esc(g.range_ko)}. ${esc(g.update_advice)}</div>
       </div>
-    `;
-  }).join("");
+    `);
+  }
+  return blocks.join("");
 }
 
 async function copyTextToClipboard(text) {
@@ -185,7 +254,7 @@ function showToast(message, type = "info") {
   setTimeout(() => el.remove(), 4200);
 }
 
-async function api(path, options = {}) {
+async function _apiFetch(path, options = {}) {
   const opts = {
     credentials: "same-origin",
     ...options,
@@ -206,6 +275,15 @@ async function api(path, options = {}) {
   if (!res.ok) {
     throw new Error(data.detail || `요청 실패 (HTTP ${res.status})`);
   }
+  return { data, headers: res.headers, status: res.status };
+}
+
+async function apiWithHeaders(path, options = {}) {
+  return _apiFetch(path, options);
+}
+
+async function api(path, options = {}) {
+  const { data } = await _apiFetch(path, options);
   return data;
 }
 
@@ -287,6 +365,7 @@ async function checkAuthAndBoot() {
 
   overlay.classList.add("hidden");
   shell.classList.remove("hidden");
+  syncSidebarAria();
   document.getElementById("current-username").textContent = state.auth.username || "anonymous";
   document.getElementById("logout-btn").classList.toggle("hidden", !state.auth.auth_enabled);
   document.getElementById("synology-callback-url").textContent = `${window.location.origin}/api/webhooks/synology`;
@@ -359,6 +438,28 @@ function pushRoute(targetUrl, replace = false) {
   }
 }
 
+function sanitizeAssetParam(raw) {
+  if (!raw) return "";
+  return String(raw).replace(/[\u0000-\u001F\u007F]/g, "").trim().slice(0, 120);
+}
+
+function setSelectValueSafely(selectEl, value) {
+  if (!selectEl) return;
+  const cleanVal = sanitizeAssetParam(value);
+  if (!cleanVal) {
+    selectEl.value = "";
+    return;
+  }
+  const exists = Array.from(selectEl.options).some((opt) => opt.value === cleanVal);
+  if (!exists && cleanVal !== "__ANY__") {
+    const opt = document.createElement("option");
+    opt.value = cleanVal;
+    opt.textContent = `🎯 ${cleanVal}`;
+    selectEl.appendChild(opt);
+  }
+  selectEl.value = cleanVal;
+}
+
 function parseCurrentRoute() {
   const path = window.location.pathname.replace(/\/+$/, "") || "/";
   const params = new URLSearchParams(window.location.search);
@@ -367,13 +468,13 @@ function parseCurrentRoute() {
   if (cveMatch) {
     return { tab: "cve", cveId: cveMatch[1].toUpperCase(), assetTag: "" };
   }
-  if (path === "/cve") return { tab: "cve", cveId: null, assetTag: params.get("asset") || "" };
+  if (path === "/cve") return { tab: "cve", cveId: null, assetTag: sanitizeAssetParam(params.get("asset")) };
   if (path === "/assets") return { tab: "assets" };
   if (path === "/feeds") return { tab: "feeds" };
   if (path === "/channels") return { tab: "channels" };
   if (path === "/logs") return { tab: "logs", logType: params.get("type") || "delivery" };
   if (path === "/settings" || path === "/admin") return { tab: "settings" };
-  return { tab: "dashboard", assetTag: params.get("asset") || "" };
+  return { tab: "dashboard", assetTag: sanitizeAssetParam(params.get("asset")) };
 }
 
 async function applyCurrentRoute() {
@@ -384,22 +485,23 @@ async function applyCurrentRoute() {
   }
   if (route.tab === "cve") {
     document.getElementById("cve-detail-container").classList.add("hidden");
-    const cveAsset = route.assetTag || "";
+    const cveAsset = sanitizeAssetParam(route.assetTag);
     state.cveFilter.asset_impacted_only = cveAsset === "__ANY__";
     state.cveFilter.asset_tag = cveAsset && cveAsset !== "__ANY__" ? cveAsset : "";
-    const cveSel = document.getElementById("cve-asset-tag-filter");
-    if (cveSel) cveSel.value = cveAsset;
+    state.cveFilter.page = 1;
+    setSelectValueSafely(document.getElementById("cve-asset-tag-filter"), cveAsset);
     switchTab("cve", { updateUrl: false });
     return;
   }
   if (route.tab === "dashboard" && route.assetTag) {
+    const cleanTag = sanitizeAssetParam(route.assetTag);
     state.articles.source_group = "";
     state.articles.search = "";
     state.articles.urgent_only = false;
-    state.articles.asset_impacted_only = false;
-    state.articles.asset_tag = route.assetTag;
+    state.articles.asset_impacted_only = cleanTag === "__ANY__";
+    state.articles.asset_tag = cleanTag && cleanTag !== "__ANY__" ? cleanTag : "";
     state.articles.page = 1;
-    document.getElementById("asset-tag-filter").value = route.assetTag;
+    setSelectValueSafely(document.getElementById("asset-tag-filter"), cleanTag);
   }
   if (route.tab === "logs") {
     const validLogTabs = ["delivery", "sync", "auth", "audit", "bot_commands"];
@@ -437,7 +539,7 @@ function switchTab(tabName, { updateUrl = true } = {}) {
   }
 
   if (tabName === "dashboard") { loadStats(); loadArticles(); }
-  if (tabName === "cve") { loadCveList(); pollCveBatchStatus(false); }
+  if (tabName === "cve") { loadStats(); loadCveList(); pollCveBatchStatus(false); }
   if (tabName === "assets") { loadAssetProfiles(); }
   if (tabName === "feeds") { loadFeeds(); }
   if (tabName === "channels") { loadChannels(); loadBotUsers(); }
@@ -472,7 +574,8 @@ async function loadStats() {
     document.getElementById("kpi-today").textContent = `오늘 수집: ${s.today_articles}건`;
     document.getElementById("kpi-urgent").textContent = s.urgent_articles;
     document.getElementById("kpi-asset-impact").textContent = s.asset_impacted_articles;
-    document.getElementById("kpi-asset-profiles").textContent = `활성 자산 태그: ${s.active_asset_profiles}개`;
+    document.getElementById("kpi-asset-profiles").textContent =
+      `활성 자산 태그: ${s.active_asset_profiles}개 · 미조치 CVE ${s.unresolved_impacted_cves ?? 0}건 / 조치완료 ${s.resolved_impacted_cves ?? 0}건`;
     document.getElementById("kpi-channels").textContent = `${s.active_channels}개`;
     document.getElementById("kpi-success-rate").textContent = `성공률 ${s.delivery_success_rate}% (${s.logs_sent}성공/${s.logs_failed}실패)`;
     const tzLabel = BROWSER_TIMEZONE ? ` (${BROWSER_TIMEZONE})` : "";
@@ -485,9 +588,25 @@ async function loadStats() {
     uBadge.classList.toggle("hidden", !s.urgent_articles);
 
     const aBadge = document.getElementById("nav-badge-assets");
-    const assetCount = s.asset_impacted_cves ?? s.asset_impacted_articles;
+    const assetCount = s.unresolved_impacted_cves ?? s.asset_impacted_cves ?? s.asset_impacted_articles;
     aBadge.textContent = assetCount;
     aBadge.classList.toggle("hidden", !assetCount);
+
+    // Update CVE Analyzer Tab KPIs
+    const setText = (id, val) => {
+      const el = document.getElementById(id);
+      if (el) el.textContent = val;
+    };
+    const critCount = s.critical_cves ?? 0;
+    const highCount = s.high_cves ?? 0;
+    setText("cve-kpi-total", s.total_detected_cves ?? 0);
+    setText("cve-kpi-total-sub", `내 자산 영향: 총 ${s.asset_impacted_cves ?? 0}건`);
+    setText("cve-kpi-high", critCount + highCount);
+    setText("cve-kpi-high-sub", `CRITICAL ${critCount}건 · HIGH ${highCount}건`);
+    setText("cve-kpi-unresolved", s.unresolved_impacted_cves ?? 0);
+    setText("cve-kpi-unresolved-sub", `미조치 자산×CVE 매칭 ${s.unresolved_triage_pairs ?? 0}건`);
+    setText("cve-kpi-resolved", s.resolved_impacted_cves ?? 0);
+    setText("cve-kpi-resolved-sub", `패치 · 백포트 · 예외 ${s.resolved_triage_pairs ?? 0}건`);
   } catch (err) {
     console.error(err);
   }
@@ -585,23 +704,13 @@ async function loadArticles() {
     });
   });
   wrap.querySelectorAll(".btn-dispatch").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      btn.disabled = true;
-      try {
-        const res = await api(`/api/articles/${btn.dataset.id}/dispatch`, { method: "POST", body: JSON.stringify({}) });
-        const sent = res.results.filter((r) => r.status === "sent").length;
-        const failed = res.results.filter((r) => r.status === "failed").length;
-        if (!res.results.length) {
-          showToast("활성화된 알림 채널이 없습니다. '봇 채널 설정'에서 채널을 추가하세요.", "error");
-        } else {
-          showToast(`수동 발송 완료: 성공 ${sent}건, 실패 ${failed}건`, failed ? "error" : "ok");
-        }
-        loadStats();
-      } catch (err) {
-        showToast(err.message, "error");
-      } finally {
-        btn.disabled = false;
-      }
+    btn.addEventListener("click", (ev) => {
+      const card = btn.closest(".article-card");
+      const titleText = card?.querySelector(".article-title")?.textContent?.trim() || `공지 #${btn.dataset.id}`;
+      openDispatchModal(
+        { type: "article", id: Number(btn.dataset.id), label: titleText },
+        ev.currentTarget,
+      );
     });
   });
 
@@ -640,17 +749,43 @@ async function openCveDetail(cveId, refresh = false, { updateUrl = true } = {}) 
   }
 }
 
+function renderCveDetailImpactBody(d) {
+  const groupsHtml = renderImpactGroupsHtml(d.asset_impact_groups, {
+    showTriage: true,
+    hideResolved: state.cveDetailHideResolved,
+  });
+  if (groupsHtml) return groupsHtml;
+  return `<div class="muted small" style="padding:4px 0">모든 영향 자산이 조치 완료 상태입니다. ('조치완료 숨김'을 해제하면 전체 내역을 볼 수 있습니다.)</div>`;
+}
+
 function renderCveDetail(d) {
   const container = document.getElementById("cve-detail-container");
   const sev = (d.cvss_severity || "UNKNOWN").toUpperCase();
   const scoreTxt = typeof d.cvss_score === "number" ? `${d.cvss_score.toFixed(1)} ${sev}` : sev;
+  const impactedCount = (d.affected_assets || []).length;
+  const unresCount = d.unresolved_count ?? impactedCount;
+  const resCount = d.resolved_count ?? 0;
 
   const assetHtml = (d.asset_impact_groups && d.asset_impact_groups.length)
     ? `<div class="ai-box" style="border-color: var(--accent)">
-        <div class="ai-box-label" style="color: var(--accent)">🎯 영향 받는 내 자산 및 조치 권고 (${(d.affected_assets || []).length}개 태그)</div>
-        ${renderImpactGroupsHtml(d.asset_impact_groups)}
+        <div class="card-header-row" style="margin-bottom:6px">
+          <div class="ai-box-label" style="color: var(--accent); margin-bottom:0">
+            🎯 영향 받는 내 자산 및 조치 권고 (${impactedCount}개 태그 · 미조치 ${unresCount} / 조치완료 ${resCount})
+          </div>
+          <div class="inline-actions">
+            <label class="checkbox-inline">
+              <input type="checkbox" id="cve-detail-hide-resolved" ${state.cveDetailHideResolved ? "checked" : ""} />
+              <span>조치완료 숨김</span>
+            </label>
+            <button type="button" id="cve-open-triage-btn" class="btn btn-secondary btn-sm">🛠️ 조치 상태 일괄 관리</button>
+          </div>
+        </div>
+        <div id="cve-detail-impact-body">${renderCveDetailImpactBody(d)}</div>
       </div>`
-    : `<div class="badge badge-ok">✅ 현재 등록된 rpm -qa 자산 태그에서 직접 영향이 감지되지 않았습니다.</div>`;
+    : `<div class="inline-actions" style="justify-content:space-between">
+        <div class="badge badge-ok">✅ 현재 등록된 rpm -qa 자산 태그에서 직접 영향이 감지되지 않았습니다.</div>
+        <button type="button" id="cve-open-triage-btn" class="btn btn-secondary btn-sm">🛠️ 조치 상태 일괄 관리</button>
+      </div>`;
 
   const productsHtml = (d.affected_products || []).slice(0, 16).map((p) => {
     const label = p.product_display || `${p.vendor ? p.vendor + "/" : ""}${p.product}`;
@@ -723,22 +858,16 @@ function renderCveDetail(d) {
   `;
 
   document.getElementById("cve-refresh-btn")?.addEventListener("click", () => openCveDetail(d.cve_id, true));
-  document.getElementById("cve-share-btn")?.addEventListener("click", async (ev) => {
-    const btn = ev.currentTarget;
-    btn.disabled = true;
-    try {
-      const res = await api(`/api/cve/${encodeURIComponent(d.cve_id)}/dispatch`, { method: "POST", body: JSON.stringify({}) });
-      const sent = res.results.filter((r) => r.status === "sent").length;
-      if (!res.results.length) {
-        showToast("활성화된 알림 채널이 없습니다.", "error");
-      } else {
-        showToast(`${d.cve_id} 리포트를 ${sent}개 채널로 발송했습니다.`, sent ? "ok" : "error");
-      }
-    } catch (err) {
-      showToast(err.message, "error");
-    } finally {
-      btn.disabled = false;
-    }
+  document.getElementById("cve-detail-hide-resolved")?.addEventListener("change", (ev) => {
+    state.cveDetailHideResolved = Boolean(ev.target.checked);
+    const bodyEl = document.getElementById("cve-detail-impact-body");
+    if (bodyEl) bodyEl.innerHTML = renderCveDetailImpactBody(d);
+  });
+  document.getElementById("cve-open-triage-btn")?.addEventListener("click", (ev) => {
+    openTriageModal([d.cve_id], ev.currentTarget);
+  });
+  document.getElementById("cve-share-btn")?.addEventListener("click", (ev) => {
+    openDispatchModal({ type: "cve", cveId: d.cve_id, label: d.cve_id }, ev.currentTarget);
   });
 }
 
@@ -747,6 +876,7 @@ const CVE_COLUMN_DEFS = [
   { key: "cvss", label: "CVSS", defaultOn: true },
   { key: "packages", label: "영향 패키지", defaultOn: true },
   { key: "assets", label: "영향 자산 태그", defaultOn: true },
+  { key: "triage", label: "조치 상태", defaultOn: true },
   { key: "title", label: "최근 공지 제목", defaultOn: true },
   { key: "published", label: "게시일", defaultOn: false },
   { key: "summary", label: "요약 여부", defaultOn: false },
@@ -768,6 +898,14 @@ function getVisibleCveColumns() {
 
 function saveVisibleCveColumns(colSet) {
   localStorage.setItem("vw_cve_columns", JSON.stringify(Array.from(colSet)));
+}
+
+function updateBulkTriageButton() {
+  const btn = document.getElementById("cve-bulk-triage-btn");
+  if (!btn) return;
+  const count = state.selectedCveIds.size;
+  btn.textContent = count > 0 ? `🛠️ 선택 CVE 일괄 조치 (${count})` : "🛠️ 선택 CVE 일괄 조치";
+  btn.classList.toggle("hidden", count === 0);
 }
 
 function renderCveColumnPicker() {
@@ -792,18 +930,50 @@ function renderCveColumnPicker() {
   });
 }
 
+function renderCvePagination() {
+  const pag = document.getElementById("cve-pagination");
+  if (!pag) return;
+  const total = state.cveFilter.total || 0;
+  const pageSize = state.cveFilter.page_size || 25;
+  const totalPages = Math.max(1, Math.ceil(total / pageSize));
+  const curPage = Math.min(state.cveFilter.page || 1, totalPages);
+  if (!total) {
+    pag.innerHTML = "";
+    return;
+  }
+  pag.innerHTML = `
+    <button type="button" class="btn btn-secondary btn-sm" id="cve-pg-prev" ${curPage <= 1 ? "disabled" : ""}>이전</button>
+    <span class="muted small">${curPage} / ${totalPages} 페이지 (총 ${total}건)</span>
+    <button type="button" class="btn btn-secondary btn-sm" id="cve-pg-next" ${curPage >= totalPages ? "disabled" : ""}>다음</button>
+  `;
+  document.getElementById("cve-pg-prev")?.addEventListener("click", () => {
+    if (state.cveFilter.page > 1) {
+      state.cveFilter.page -= 1;
+      loadCveList();
+    }
+  });
+  document.getElementById("cve-pg-next")?.addEventListener("click", () => {
+    if (state.cveFilter.page < totalPages) {
+      state.cveFilter.page += 1;
+      loadCveList();
+    }
+  });
+}
+
 function renderCveTable(items) {
   const wrap = document.getElementById("cve-table-wrap");
   if (!items.length) {
     const emptyMsg = state.cveFilter.asset_tag
       ? `🎯 <strong>${esc(state.cveFilter.asset_tag)}</strong> 자산에 영향을 주는 CVE가 없습니다.`
-      : `수집된 공지에서 추출된 CVE가 아직 없습니다. 위 입력창에 특정 CVE 번호(예: <code>CVE-2024-3094</code>)를 직접 입력해 조회해 보세요.`;
+      : `조건에 일치하는 CVE가 없습니다. 위 입력창에 특정 CVE 번호(예: <code>CVE-2024-3094</code>)를 직접 입력해 조회해 보세요.`;
     wrap.innerHTML = `<div class="empty-state">${emptyMsg}</div>`;
+    updateBulkTriageButton();
     return;
   }
 
   const visible = getVisibleCveColumns();
   const cols = CVE_COLUMN_DEFS.filter((c) => visible.has(c.key));
+  const allOnPageSelected = items.length > 0 && items.every((it) => state.selectedCveIds.has(it.cve_id));
 
   const renderCell = (it, key) => {
     switch (key) {
@@ -822,6 +992,14 @@ function renderCveTable(items) {
         const tags = it.affected_tags || [];
         return `<td><div class="chips-row">${tags.length ? tags.map((t) => `<span class="badge badge-asset">🎯 ${esc(t)}</span>`).join("") : `<span class="muted">-</span>`}</div></td>`;
       }
+      case "triage": {
+        const totalTags = (it.affected_tags || []).length;
+        const badge = renderTriageBadge(it.triage_status || (totalTags ? "open" : "none"));
+        const countMeta = totalTags
+          ? `<span class="muted small" style="margin-left:4px">${it.unresolved_count ?? 0}/${totalTags} 미조치</span>`
+          : "";
+        return `<td><div class="inline-actions">${badge}${countMeta}</div></td>`;
+      }
       case "title":
         return `<td>${esc(it.latest_title)}</td>`;
       case "published":
@@ -831,7 +1009,7 @@ function renderCveTable(items) {
       case "articles":
         return `<td style="white-space:nowrap">${it.article_count}건</td>`;
       case "actions":
-        return `<td><a class="btn btn-secondary btn-sm btn-open-cve" href="/cve/${encodeURIComponent(it.cve_id)}" data-cve="${esc(it.cve_id)}">요약 보기</a></td>`;
+        return `<td><div class="inline-actions"><a class="btn btn-secondary btn-sm btn-open-cve" href="/cve/${encodeURIComponent(it.cve_id)}" data-cve="${esc(it.cve_id)}">요약 보기</a><button type="button" class="btn btn-secondary btn-sm btn-triage-cve" data-cve="${esc(it.cve_id)}">조치</button></div></td>`;
       default:
         return `<td>-</td>`;
     }
@@ -840,10 +1018,18 @@ function renderCveTable(items) {
   wrap.innerHTML = `
     <table>
       <thead>
-        <tr>${cols.map((c) => `<th>${esc(c.label)}</th>`).join("")}</tr>
+        <tr>
+          <th style="width:36px"><input type="checkbox" id="cve-select-all-chk" aria-label="현재 페이지 CVE 전체 선택" ${allOnPageSelected ? "checked" : ""} /></th>
+          ${cols.map((c) => `<th>${esc(c.label)}</th>`).join("")}
+        </tr>
       </thead>
       <tbody>
-        ${items.map((it) => `<tr>${cols.map((c) => renderCell(it, c.key)).join("")}</tr>`).join("")}
+        ${items.map((it) => `
+          <tr>
+            <td><input type="checkbox" class="cve-row-select" data-cve="${esc(it.cve_id)}" aria-label="${esc(it.cve_id)} 선택" ${state.selectedCveIds.has(it.cve_id) ? "checked" : ""} /></td>
+            ${cols.map((c) => renderCell(it, c.key)).join("")}
+          </tr>
+        `).join("")}
       </tbody>
     </table>
   `;
@@ -854,17 +1040,59 @@ function renderCveTable(items) {
       openCveDetail(link.dataset.cve);
     });
   });
+  wrap.querySelectorAll(".btn-triage-cve").forEach((btn) => {
+    btn.addEventListener("click", (ev) => {
+      openTriageModal([btn.dataset.cve], ev.currentTarget);
+    });
+  });
+  wrap.querySelector("#cve-select-all-chk")?.addEventListener("change", (ev) => {
+    const checked = Boolean(ev.target.checked);
+    items.forEach((it) => {
+      if (checked) state.selectedCveIds.add(it.cve_id);
+      else state.selectedCveIds.delete(it.cve_id);
+    });
+    wrap.querySelectorAll(".cve-row-select").forEach((cb) => { cb.checked = checked; });
+    updateBulkTriageButton();
+  });
+  wrap.querySelectorAll(".cve-row-select").forEach((cb) => {
+    cb.addEventListener("change", () => {
+      if (cb.checked) state.selectedCveIds.add(cb.dataset.cve);
+      else state.selectedCveIds.delete(cb.dataset.cve);
+      const selectAll = wrap.querySelector("#cve-select-all-chk");
+      if (selectAll) {
+        selectAll.checked = items.length > 0 && items.every((it) => state.selectedCveIds.has(it.cve_id));
+      }
+      updateBulkTriageButton();
+    });
+  });
+  updateBulkTriageButton();
 }
 
 async function loadCveList() {
   const search = document.getElementById("cve-list-search")?.value.trim() || "";
-  const p = new URLSearchParams();
+  const pageSize = state.cveFilter.page_size || 25;
+  const page = Math.max(1, state.cveFilter.page || 1);
+  const offset = (page - 1) * pageSize;
+
+  const p = new URLSearchParams({
+    limit: String(pageSize),
+    offset: String(offset),
+    sort: state.cveFilter.sort || "latest",
+  });
   if (search) p.set("search", search);
   if (state.cveFilter.asset_tag) p.set("asset_tag", state.cveFilter.asset_tag);
   if (state.cveFilter.asset_impacted_only) p.set("asset_impacted_only", "true");
-  const items = await api(`/api/cve?${p.toString()}`);
+  if (state.cveFilter.severity) p.set("severity", state.cveFilter.severity);
+  if (state.cveFilter.triage) p.set("triage", state.cveFilter.triage);
+  if (state.cveFilter.hide_resolved) p.set("hide_resolved", "true");
+
+  const { data: items, headers } = await apiWithHeaders(`/api/cve?${p.toString()}`);
+  const totalHeader = headers.get("X-Total-Count");
+  const total = totalHeader !== null ? Number(totalHeader) : items.length;
+  state.cveFilter.total = Number.isFinite(total) ? total : items.length;
   state.cveItems = items;
   renderCveTable(items);
+  renderCvePagination();
 }
 
 let cveBatchPollTimer = null;
@@ -941,21 +1169,56 @@ async function loadAdminCvePicker() {
   }
 }
 
+function buildClientSearchMatcher(rawQuery) {
+  const q = String(rawQuery || "").trim();
+  if (!q) return () => true;
+  if (q.length >= 2 && q.startsWith("/") && q.endsWith("/")) {
+    try {
+      const re = new RegExp(q.slice(1, -1), "i");
+      return (tokens = [], texts = []) =>
+        tokens.some((t) => t && re.test(String(t))) || texts.some((txt) => txt && re.test(String(txt)));
+    } catch {
+      return () => false;
+    }
+  }
+  if (q.includes("*") || q.includes("?")) {
+    const escaped = q
+      .toLowerCase()
+      .replace(/[.+^${}()|[\]\\]/g, "\\$&")
+      .replace(/\*/g, ".*")
+      .replace(/\?/g, ".");
+    const re = new RegExp(`^${escaped}$`, "i");
+    return (tokens = [], texts = []) => {
+      if (tokens.some((t) => t && re.test(String(t)))) return true;
+      for (const txt of texts) {
+        if (!txt) continue;
+        const s = String(txt);
+        if (re.test(s)) return true;
+        if (s.split(/[\s,;:()[\]<>"'|/]+/).some((w) => w && re.test(w))) return true;
+      }
+      return false;
+    };
+  }
+  const low = q.toLowerCase();
+  return (tokens = [], texts = []) =>
+    tokens.some((t) => t && String(t).toLowerCase().includes(low)) ||
+    texts.some((txt) => txt && String(txt).toLowerCase().includes(low));
+}
+
 function renderAdminCvePickerList() {
   const wrap = document.getElementById("admin-cve-picker-list");
   if (!wrap) return;
-  const q = (document.getElementById("admin-cve-picker-search")?.value || "").trim().toLowerCase();
+  const rawQ = (document.getElementById("admin-cve-picker-search")?.value || "").trim();
+  const matcher = buildClientSearchMatcher(rawQ);
   const checkedSet = new Set(
     Array.from(wrap.querySelectorAll('input[name="admin-cve-pick"]:checked')).map((el) => el.value)
   );
-  const filtered = adminPickerCves.filter((it) => {
-    if (!q) return true;
-    return (
-      it.cve_id.toLowerCase().includes(q) ||
-      (it.latest_title || "").toLowerCase().includes(q) ||
-      (it.affected_packages || []).some((p) => p.toLowerCase().includes(q))
-    );
-  });
+  const filtered = adminPickerCves.filter((it) =>
+    matcher(
+      [it.cve_id, ...(it.affected_tags || []), ...(it.affected_packages || [])],
+      [it.latest_title || ""],
+    )
+  );
   if (!filtered.length) {
     wrap.innerHTML = `<span class="muted small">표시할 CVE가 없습니다.</span>`;
     return;
@@ -1010,7 +1273,7 @@ async function pollCveBatchStatus(refreshTable = true) {
     const st = await api("/api/cve/batch/status");
     renderCveBatchBanner(st);
     if (refreshTable && state.tab === "cve") {
-      await loadCveList();
+      await Promise.all([loadCveList(), loadStats()]);
     }
     if (st.running) {
       scheduleCveBatchPoll();
@@ -1030,17 +1293,17 @@ async function loadAssetProfiles() {
 
   // Refresh dashboard & CVE asset tag dropdowns
   const sel = document.getElementById("asset-tag-filter");
-  const curVal = sel.value;
+  const curDashVal = state.articles.asset_impacted_only ? "__ANY__" : (state.articles.asset_tag || sel.value);
   sel.innerHTML = `<option value="">모든 자산 태그</option><option value="__ANY__">🎯 내 자산 영향 공지만</option>` +
     profiles.map((p) => `<option value="${esc(p.tag)}">🎯 ${esc(p.tag)} (${p.impacted_article_count}건)</option>`).join("");
-  sel.value = curVal;
+  setSelectValueSafely(sel, curDashVal);
 
   const cveSel = document.getElementById("cve-asset-tag-filter");
   if (cveSel) {
     const curCveVal = state.cveFilter.asset_impacted_only ? "__ANY__" : (state.cveFilter.asset_tag || cveSel.value);
     cveSel.innerHTML = `<option value="">모든 자산 태그</option><option value="__ANY__">🎯 내 자산 영향 CVE만</option>` +
       profiles.map((p) => `<option value="${esc(p.tag)}">🎯 ${esc(p.tag)} (${p.impacted_cve_count ?? 0}건)</option>`).join("");
-    cveSel.value = curCveVal;
+    setSelectValueSafely(cveSel, curCveVal);
   }
 
   const list = document.getElementById("asset-profiles-list");
@@ -1049,18 +1312,24 @@ async function loadAssetProfiles() {
     return;
   }
 
-  list.innerHTML = profiles.map((p) => `
+  list.innerHTML = profiles.map((p) => {
+    const unres = p.unresolved_cve_count ?? 0;
+    const res = p.resolved_cve_count ?? 0;
+    return `
     <div class="asset-profile-card">
       <div class="card-header-row" style="margin:0">
-        <div>
+        <div class="chips-row">
           <strong style="font-size:1rem">🎯 ${esc(p.tag)}</strong>
           ${p.enabled ? `<span class="badge badge-ok">활성</span>` : `<span class="badge badge-muted">비활성</span>`}
           <a class="badge badge-asset badge-clickable btn-view-impacted-cves" href="/cve?asset=${encodeURIComponent(p.tag)}" data-tag="${esc(p.tag)}" title="${esc(p.tag)} 영향 CVE 목록 바로 보기">영향 CVE ${p.impacted_cve_count ?? 0}건 →</a>
+          <span class="badge ${unres > 0 ? "badge-triage-open" : "badge-muted"}">미조치 CVE ${unres}건</span>
+          <span class="badge ${res > 0 ? "badge-ok" : "badge-muted"}">조치완료 ${res}건</span>
         </div>
         <div class="inline-actions">
           <button class="btn btn-secondary btn-sm btn-view-pkgs" data-id="${p.id}" data-tag="${esc(p.tag)}">패키지 (${p.package_count})</button>
           <a class="btn btn-secondary btn-sm" href="/api/assets/${p.id}/export?format=txt" download title="rpm -qa 원본 텍스트 내보내기">⬇ TXT</a>
           <a class="btn btn-secondary btn-sm" href="/api/assets/${p.id}/export?format=csv" download title="엑셀용 CSV 내보내기">⬇ CSV</a>
+          <button type="button" class="btn btn-secondary btn-sm btn-edit-asset" data-id="${p.id}">수정</button>
           <button class="btn btn-secondary btn-sm btn-toggle-asset" data-id="${p.id}" data-enabled="${p.enabled ? "1" : "0"}">${p.enabled ? "비활성화" : "활성화"}</button>
           <button class="btn btn-danger-ghost btn-sm btn-del-asset" data-id="${p.id}">삭제</button>
         </div>
@@ -1068,7 +1337,8 @@ async function loadAssetProfiles() {
       ${p.description ? `<div class="muted small">${esc(p.description)}</div>` : ""}
       <div class="muted small">업데이트: ${esc(fmtDate(p.updated_at))}</div>
     </div>
-  `).join("");
+  `;
+  }).join("");
 
   list.querySelectorAll(".btn-view-impacted-cves").forEach((link) => {
     link.addEventListener("click", (e) => {
@@ -1079,6 +1349,12 @@ async function loadAssetProfiles() {
   });
   list.querySelectorAll(".btn-view-pkgs").forEach((b) => {
     b.addEventListener("click", () => openAssetPackages(Number(b.dataset.id), b.dataset.tag));
+  });
+  list.querySelectorAll(".btn-edit-asset").forEach((b) => {
+    b.addEventListener("click", (ev) => {
+      const prof = state.assetProfiles.find((x) => x.id === Number(b.dataset.id));
+      if (prof) openAssetEditModal(prof, ev.currentTarget);
+    });
   });
   list.querySelectorAll(".btn-toggle-asset").forEach((b) => {
     b.addEventListener("click", async () => {
@@ -1101,6 +1377,14 @@ async function loadAssetProfiles() {
       loadStats();
     });
   });
+}
+
+function openAssetEditModal(prof, triggerEl = null) {
+  document.getElementById("asset-edit-id").value = prof.id;
+  document.getElementById("asset-edit-tag").value = prof.tag || "";
+  document.getElementById("asset-edit-desc").value = prof.description || "";
+  document.getElementById("asset-edit-enabled").checked = Boolean(prof.enabled);
+  openModal("asset-edit-modal", triggerEl);
 }
 
 async function openAssetPackages(profileId, tag) {
@@ -1176,6 +1460,7 @@ async function loadFeeds() {
             <td>
               <div class="inline-actions">
                 <button class="btn btn-secondary btn-sm btn-sync-feed" data-id="${f.id}">수집</button>
+                <button type="button" class="btn btn-secondary btn-sm btn-edit-feed" data-id="${f.id}">수정</button>
                 <button class="btn btn-secondary btn-sm btn-toggle-feed" data-id="${f.id}" data-enabled="${f.enabled ? "1" : "0"}">${f.enabled ? "끄기" : "켜기"}</button>
                 <button class="btn btn-danger-ghost btn-sm btn-del-feed" data-id="${f.id}">삭제</button>
               </div>
@@ -1206,6 +1491,12 @@ async function loadFeeds() {
       }
     });
   });
+  wrap.querySelectorAll(".btn-edit-feed").forEach((b) => {
+    b.addEventListener("click", (ev) => {
+      const feed = state.feeds.find((x) => x.id === Number(b.dataset.id));
+      if (feed) openFeedModal(feed, ev.currentTarget);
+    });
+  });
   wrap.querySelectorAll(".btn-toggle-feed").forEach((b) => {
     b.addEventListener("click", async () => {
       await api(`/api/feeds/${b.dataset.id}`, {
@@ -1225,6 +1516,17 @@ async function loadFeeds() {
       loadStats();
     });
   });
+}
+
+function openFeedModal(feed = null, triggerEl = null) {
+  document.getElementById("feed-modal-title").textContent = feed ? "📡 RSS 피드 수정" : "📡 사용자 정의 RSS 피드 추가";
+  document.getElementById("feed-id").value = feed ? feed.id : "";
+  document.getElementById("feed-name").value = feed ? feed.name : "";
+  document.getElementById("feed-group").value = feed ? (feed.source_group || "사용자 정의") : "사용자 정의";
+  document.getElementById("feed-url").value = feed ? (feed.url || "") : "";
+  document.getElementById("feed-enabled").checked = feed ? Boolean(feed.enabled) : true;
+  document.getElementById("feed-submit-btn").textContent = feed ? "피드 수정" : "피드 추가";
+  openModal("feed-modal", triggerEl);
 }
 
 // ---------- Channels ----------
@@ -1296,9 +1598,9 @@ async function loadChannels() {
     });
   });
   grid.querySelectorAll(".btn-edit-ch").forEach((b) => {
-    b.addEventListener("click", () => {
+    b.addEventListener("click", (ev) => {
       const ch = state.channels.find((x) => x.id === Number(b.dataset.id));
-      if (ch) openChannelModal(ch);
+      if (ch) openChannelModal(ch, ev.currentTarget);
     });
   });
   grid.querySelectorAll(".btn-del-ch").forEach((b) => {
@@ -1328,7 +1630,7 @@ function togglePlatformFields(platform) {
   updateChannelModalDelayPlaceholders(platform);
 }
 
-function openChannelModal(ch = null) {
+function openChannelModal(ch = null, triggerEl = null) {
   document.getElementById("channel-modal-title").textContent = ch ? "🤖 알림 채널 수정" : "🤖 알림 채널 추가";
   document.getElementById("ch-id").value = ch ? ch.id : "";
   document.getElementById("ch-platform").value = ch ? ch.platform : "telegram";
@@ -1371,7 +1673,7 @@ function openChannelModal(ch = null) {
   ).join("");
 
   togglePlatformFields(document.getElementById("ch-platform").value);
-  document.getElementById("channel-modal").classList.remove("hidden");
+  openModal("channel-modal", triggerEl);
 }
 
 // ---------- Bot Users Whitelist & Approval Queue ----------
@@ -2043,6 +2345,9 @@ async function loadSettings() {
     const el = document.getElementById(id);
     if (el) el.value = val ?? "";
   };
+  setVal("set-public-base-url", s.public_base_url || "");
+  setVal("set-retention-ops", s.log_retention_days_ops ?? 90);
+  setVal("set-retention-security", s.log_retention_days_security ?? 365);
   setVal("net-outbound-blocked", s.outbound_blocked_cidrs || "");
   setVal("net-outbound-allowed", s.outbound_allowed_cidrs || "");
   setVal("net-inbound-blocked", s.inbound_blocked_cidrs || "");
@@ -2058,9 +2363,9 @@ async function loadSettings() {
 function jumpToAssetCves(tag) {
   state.cveFilter.asset_impacted_only = false;
   state.cveFilter.asset_tag = tag;
+  state.cveFilter.page = 1;
   document.getElementById("cve-list-search").value = "";
-  const cveSel = document.getElementById("cve-asset-tag-filter");
-  if (cveSel) cveSel.value = tag;
+  setSelectValueSafely(document.getElementById("cve-asset-tag-filter"), tag);
   document.getElementById("cve-detail-container").classList.add("hidden");
   switchTab("cve");
 }
@@ -2078,9 +2383,281 @@ function jumpToAssetDashboard(tag) {
   });
   document.getElementById("urgent-only-toggle").checked = false;
   document.getElementById("article-search-input").value = "";
-  document.getElementById("asset-tag-filter").value = tag;
+  setSelectValueSafely(document.getElementById("asset-tag-filter"), tag);
 
   switchTab("dashboard");
+}
+
+// ---------- Modal Focus Trap & Mobile Drawer ----------
+function getModalFocusableElements(modalEl) {
+  const selector = [
+    'a[href]',
+    'button:not([disabled])',
+    'input:not([disabled]):not([type="hidden"])',
+    'select:not([disabled])',
+    'textarea:not([disabled])',
+    '[tabindex]:not([tabindex="-1"])',
+  ].join(",");
+  return Array.from(modalEl.querySelectorAll(selector)).filter(
+    (el) => !el.closest(".hidden") && el.offsetParent !== null,
+  );
+}
+
+function openModal(modalId, openerEl = null) {
+  const modalEl = document.getElementById(modalId);
+  if (!modalEl) return;
+  const opener = openerEl instanceof HTMLElement ? openerEl : (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+  state.modalStack = state.modalStack.filter((entry) => entry.modalId !== modalId);
+  state.modalStack.push({ modalId, opener });
+  modalEl.classList.remove("hidden");
+  const focusables = getModalFocusableElements(modalEl);
+  const firstInput = focusables.find((el) => !el.classList.contains("modal-close")) || focusables[0];
+  if (firstInput) {
+    requestAnimationFrame(() => firstInput.focus());
+  }
+}
+
+function closeModal(modalId) {
+  const modalEl = document.getElementById(modalId);
+  if (!modalEl) return;
+  modalEl.classList.add("hidden");
+  const idx = state.modalStack.findIndex((entry) => entry.modalId === modalId);
+  let opener = null;
+  if (idx !== -1) {
+    opener = state.modalStack[idx].opener;
+    state.modalStack.splice(idx, 1);
+  }
+  if (opener && document.body.contains(opener) && opener.offsetParent !== null) {
+    requestAnimationFrame(() => opener.focus());
+  }
+}
+
+function closeTopModal() {
+  if (state.modalStack.length > 0) {
+    const top = state.modalStack[state.modalStack.length - 1];
+    closeModal(top.modalId);
+    return true;
+  }
+  const openModals = Array.from(document.querySelectorAll(".modal:not(.hidden)"));
+  if (openModals.length > 0) {
+    closeModal(openModals[openModals.length - 1].id);
+    return true;
+  }
+  return false;
+}
+
+function isMobileViewport() {
+  return window.matchMedia("(max-width: 900px)").matches;
+}
+
+function syncSidebarAria() {
+  const shell = document.getElementById("app-shell");
+  const sidebar = document.getElementById("app-sidebar");
+  const backdrop = document.getElementById("sidebar-backdrop");
+  const menuBtn = document.getElementById("mobile-menu-btn");
+  if (!shell || !sidebar || !backdrop || !menuBtn) return;
+  if (isMobileViewport()) {
+    const open = sidebar.classList.contains("open");
+    backdrop.classList.toggle("hidden", !open);
+    menuBtn.setAttribute("aria-expanded", open ? "true" : "false");
+  } else {
+    backdrop.classList.add("hidden");
+    const collapsed = shell.classList.contains("sidebar-collapsed");
+    menuBtn.setAttribute("aria-expanded", collapsed ? "false" : "true");
+  }
+}
+
+function setMobileDrawerOpen(open) {
+  const sidebar = document.getElementById("app-sidebar");
+  const backdrop = document.getElementById("sidebar-backdrop");
+  const menuBtn = document.getElementById("mobile-menu-btn");
+  if (!sidebar || !backdrop || !menuBtn) return;
+  sidebar.classList.toggle("open", Boolean(open));
+  backdrop.classList.toggle("hidden", !open);
+  menuBtn.setAttribute("aria-expanded", open ? "true" : "false");
+}
+
+function toggleSidebarSlide() {
+  if (isMobileViewport()) {
+    const sidebar = document.getElementById("app-sidebar");
+    const isOpen = sidebar?.classList.contains("open");
+    setMobileDrawerOpen(!isOpen);
+    return;
+  }
+  const shell = document.getElementById("app-shell");
+  if (!shell) return;
+  shell.classList.toggle("sidebar-collapsed");
+  syncSidebarAria();
+}
+
+// ---------- Bulk Triage Modal ----------
+const TRIAGE_MODE_LABELS = {
+  auto: "자동",
+  wildcard: "와일드카드",
+  regex: "정규식",
+  contains: "부분 포함",
+};
+
+function renderTriageTagList() {
+  const wrap = document.getElementById("triage-tag-list");
+  const metaEl = document.getElementById("triage-preview-meta");
+  if (!wrap || !metaEl) return;
+
+  const { cveIds, candidates, matchedTags, selectedTags, resolvedMode, error } = state.triageModal;
+  if (error) {
+    metaEl.textContent = `⚠️ ${error}`;
+    metaEl.style.color = "var(--danger)";
+  } else {
+    metaEl.style.color = "";
+    const modeTxt = TRIAGE_MODE_LABELS[resolvedMode] || resolvedMode;
+    metaEl.textContent = `후보 ${candidates.length}개 중 일치 ${matchedTags.length}개 (${modeTxt}) · 선택 ${selectedTags.size}개`;
+  }
+
+  if (!candidates.length) {
+    wrap.innerHTML = `<div class="muted small" style="padding:6px 4px">범위에 해당하는 자산 태그가 없습니다. '등록된 모든 자산 태그'로 전환해 확인해 보세요.</div>`;
+    return;
+  }
+
+  const matchedSet = new Set(matchedTags);
+  const singleCveTriage = cveIds.length === 1 && state.currentCve?.cve_id === cveIds[0]
+    ? (state.currentCve.triage_by_tag || {})
+    : (cveIds.length === 1
+      ? (state.cveItems.find((it) => it.cve_id === cveIds[0])?.triage_by_tag || {})
+      : {});
+
+  wrap.innerHTML = candidates.map((tag) => {
+    const isMatched = matchedSet.has(tag);
+    const isChecked = selectedTags.has(tag);
+    const curTriage = singleCveTriage[tag];
+    const badgeHtml = curTriage ? renderTriageBadge(curTriage.status || "open", curTriage.note || "", curTriage.updated_by || "") : "";
+    return `
+      <div class="triage-tag-row">
+        <label class="checkbox-inline" style="flex:1">
+          <input type="checkbox" class="triage-tag-chk" value="${esc(tag)}" ${isChecked ? "checked" : ""} />
+          <span><strong>${esc(tag)}</strong>${isMatched && state.triageModal.pattern ? ` <span class="badge badge-source">일치</span>` : ""}</span>
+        </label>
+        ${badgeHtml}
+      </div>
+    `;
+  }).join("");
+
+  wrap.querySelectorAll(".triage-tag-chk").forEach((cb) => {
+    cb.addEventListener("change", () => {
+      if (cb.checked) state.triageModal.selectedTags.add(cb.value);
+      else state.triageModal.selectedTags.delete(cb.value);
+      const countTxt = `후보 ${state.triageModal.candidates.length}개 중 일치 ${state.triageModal.matchedTags.length}개 (${TRIAGE_MODE_LABELS[state.triageModal.resolvedMode] || state.triageModal.resolvedMode}) · 선택 ${state.triageModal.selectedTags.size}개`;
+      if (!state.triageModal.error) metaEl.textContent = countTxt;
+    });
+  });
+}
+
+async function previewTriageTags(selectMatched = true) {
+  const scope = document.getElementById("triage-scope")?.value || "impacted_only";
+  const mode = document.getElementById("triage-pattern-mode")?.value || "auto";
+  const pattern = document.getElementById("triage-pattern-input")?.value || "";
+  state.triageModal.scope = scope;
+  state.triageModal.mode = mode;
+  state.triageModal.pattern = pattern;
+
+  try {
+    const res = await api("/api/triage/preview-tags", {
+      method: "POST",
+      body: JSON.stringify({
+        cve_ids: state.triageModal.cveIds,
+        scope,
+        mode,
+        pattern,
+      }),
+    });
+    state.triageModal.candidates = res.candidates || [];
+    state.triageModal.matchedTags = res.matched_tags || [];
+    state.triageModal.resolvedMode = res.resolved_mode || mode;
+    state.triageModal.error = "";
+    if (selectMatched) {
+      state.triageModal.selectedTags = new Set(state.triageModal.matchedTags);
+    }
+  } catch (err) {
+    state.triageModal.matchedTags = [];
+    state.triageModal.error = err.message;
+  }
+  renderTriageTagList();
+}
+
+async function openTriageModal(cveIds, triggerEl = null) {
+  const normalized = Array.from(new Set((cveIds || []).map((c) => String(c).trim().toUpperCase()).filter(Boolean)));
+  if (!normalized.length) {
+    showToast("조치 상태를 관리할 CVE를 선택해 주세요.", "error");
+    return;
+  }
+  state.triageModal = {
+    cveIds: normalized,
+    scope: "impacted_only",
+    mode: "auto",
+    pattern: "",
+    candidates: [],
+    matchedTags: [],
+    selectedTags: new Set(),
+    resolvedMode: "auto",
+    error: "",
+  };
+  const summaryEl = document.getElementById("triage-cve-summary");
+  if (summaryEl) {
+    const previewCves = normalized.slice(0, 5).join(", ") + (normalized.length > 5 ? ` 외 ${normalized.length - 5}건` : "");
+    summaryEl.textContent = `대상 CVE (${normalized.length}건): ${previewCves}`;
+  }
+  document.getElementById("triage-scope").value = "impacted_only";
+  document.getElementById("triage-pattern-mode").value = "auto";
+  document.getElementById("triage-pattern-input").value = "";
+  document.getElementById("triage-status-select").value = "patched";
+  document.getElementById("triage-note-input").value = "";
+  openModal("triage-modal", triggerEl);
+  await previewTriageTags(true);
+}
+
+// ---------- Manual Dispatch Channel Picker Modal ----------
+async function openDispatchModal(target, triggerEl = null) {
+  state.dispatchModal = {
+    type: target.type,
+    id: target.id ?? null,
+    cveId: target.cveId || "",
+    label: target.label || "",
+  };
+  const summaryEl = document.getElementById("dispatch-target-summary");
+  if (summaryEl) {
+    summaryEl.textContent = target.type === "cve"
+      ? `발송 대상 CVE 리포트: ${target.cveId}`
+      : `발송 대상 보안 공지: ${target.label}`;
+  }
+  const listEl = document.getElementById("dispatch-channel-list");
+  listEl.innerHTML = `<span class="muted small">채널 목록을 불러오는 중...</span>`;
+  openModal("dispatch-modal", triggerEl);
+
+  try {
+    const channels = await api("/api/channels");
+    state.channels = channels;
+    if (!channels.length) {
+      listEl.innerHTML = `<div class="muted small" style="padding:6px 4px">등록된 알림 채널이 없습니다. '봇 채널 설정' 탭에서 채널을 먼저 추가하세요.</div>`;
+      return;
+    }
+    listEl.innerHTML = channels.map((c) => {
+      const plat = PLATFORM_LABELS[c.platform] || esc(c.platform);
+      const disabledAttr = c.enabled ? "" : "disabled";
+      const checkedAttr = c.enabled ? "checked" : "";
+      const rowCls = c.enabled ? "dispatch-channel-row" : "dispatch-channel-row is-disabled";
+      const badge = c.enabled ? `<span class="badge badge-ok">활성</span>` : `<span class="badge badge-muted">(비활성)</span>`;
+      return `
+        <div class="${rowCls}">
+          <label class="checkbox-inline" style="flex:1">
+            <input type="checkbox" name="dispatch-channel-id" value="${c.id}" ${checkedAttr} ${disabledAttr} />
+            <span><strong>${esc(c.name)}</strong> <span class="muted small">(${plat})</span></span>
+          </label>
+          ${badge}
+        </div>
+      `;
+    }).join("");
+  } catch (err) {
+    listEl.innerHTML = `<div class="error-box">${esc(err.message)}</div>`;
+  }
 }
 
 function on(id, event, handler) {
@@ -2104,9 +2681,14 @@ function bindEvents() {
     el.addEventListener("click", (e) => {
       if (!isPlainLeftClick(e)) return;
       e.preventDefault();
+      setMobileDrawerOpen(false);
       switchTab(el.dataset.tab);
     });
   });
+
+  on("mobile-menu-btn", "click", toggleSidebarSlide);
+  on("sidebar-backdrop", "click", () => setMobileDrawerOpen(false));
+  window.addEventListener("resize", syncSidebarAria);
 
   // Topbar quick CVE & Sync all
   on("quick-cve-form", "submit", (e) => {
@@ -2172,16 +2754,89 @@ function bindEvents() {
     const val = document.getElementById("cve-lookup-input").value.trim();
     if (val) openCveDetail(val);
   });
-  on("cve-list-search", "input", () => loadCveList());
+  let cveSearchTimer = null;
+  on("cve-list-search", "input", () => {
+    clearTimeout(cveSearchTimer);
+    cveSearchTimer = setTimeout(() => {
+      state.cveFilter.page = 1;
+      loadCveList();
+    }, 250);
+  });
   on("cve-asset-tag-filter", "change", (e) => {
     const v = e.target.value;
     state.cveFilter.asset_impacted_only = v === "__ANY__";
     state.cveFilter.asset_tag = v && v !== "__ANY__" ? v : "";
+    state.cveFilter.page = 1;
     const url = state.cveFilter.asset_tag
       ? `/cve?asset=${encodeURIComponent(state.cveFilter.asset_tag)}`
       : (state.cveFilter.asset_impacted_only ? "/cve?asset=__ANY__" : "/cve");
     pushRoute(url, true);
     loadCveList();
+  });
+  on("cve-severity-filter", "change", (e) => {
+    state.cveFilter.severity = e.target.value || "";
+    state.cveFilter.page = 1;
+    loadCveList();
+  });
+  on("cve-triage-filter", "change", (e) => {
+    state.cveFilter.triage = e.target.value || "";
+    state.cveFilter.page = 1;
+    loadCveList();
+  });
+  on("cve-sort-select", "change", (e) => {
+    state.cveFilter.sort = e.target.value || "latest";
+    state.cveFilter.page = 1;
+    loadCveList();
+  });
+  on("cve-hide-resolved-toggle", "change", (e) => {
+    state.cveFilter.hide_resolved = Boolean(e.target.checked);
+    state.cveFilter.page = 1;
+    loadCveList();
+  });
+  on("cve-bulk-triage-btn", "click", (e) => {
+    openTriageModal(Array.from(state.selectedCveIds), e.currentTarget);
+  });
+  document.querySelectorAll("#cve-kpi-grid [data-cve-kpi]").forEach((cardBtn) => {
+    cardBtn.addEventListener("click", () => {
+      const kind = cardBtn.dataset.cveKpi;
+      document.querySelectorAll("#cve-kpi-grid [data-cve-kpi]").forEach((b) => {
+        b.classList.toggle("active", b === cardBtn && kind !== "all");
+      });
+      if (kind === "all") {
+        state.cveFilter.asset_tag = "";
+        state.cveFilter.asset_impacted_only = false;
+        state.cveFilter.severity = "";
+        state.cveFilter.triage = "";
+        state.cveFilter.hide_resolved = false;
+      } else if (kind === "critical") {
+        state.cveFilter.severity = "CRITICAL";
+        state.cveFilter.triage = "";
+      } else if (kind === "unresolved") {
+        state.cveFilter.asset_tag = "";
+        state.cveFilter.asset_impacted_only = true;
+        state.cveFilter.severity = "";
+        state.cveFilter.triage = "unresolved";
+        state.cveFilter.hide_resolved = false;
+      } else if (kind === "resolved") {
+        state.cveFilter.asset_tag = "";
+        state.cveFilter.asset_impacted_only = true;
+        state.cveFilter.severity = "";
+        state.cveFilter.triage = "resolved";
+        state.cveFilter.hide_resolved = false;
+      }
+      state.cveFilter.page = 1;
+      setSelectValueSafely(
+        document.getElementById("cve-asset-tag-filter"),
+        state.cveFilter.asset_impacted_only ? "__ANY__" : state.cveFilter.asset_tag,
+      );
+      const sevSel = document.getElementById("cve-severity-filter");
+      if (sevSel) sevSel.value = state.cveFilter.severity;
+      const triSel = document.getElementById("cve-triage-filter");
+      if (triSel) triSel.value = state.cveFilter.triage;
+      const hideChk = document.getElementById("cve-hide-resolved-toggle");
+      if (hideChk) hideChk.checked = state.cveFilter.hide_resolved;
+      loadCveList();
+    });
   });
   on("cve-batch-cvss-btn", "click", () => startCveBatch("cvss"));
   on("cve-batch-summary-btn", "click", () => startCveBatch("summarize"));
@@ -2255,9 +2910,9 @@ function bindEvents() {
     await loadAssetProfiles();
     loadStats();
   });
-  on("open-asset-import-btn", "click", () => {
+  on("open-asset-import-btn", "click", (e) => {
     document.getElementById("asset-import-form")?.reset();
-    document.getElementById("asset-import-modal")?.classList.remove("hidden");
+    openModal("asset-import-modal", e.currentTarget);
   });
   on("asset-import-form", "submit", async (e) => {
     e.preventDefault();
@@ -2276,7 +2931,7 @@ function bindEvents() {
     fd.append("mode", mode);
     try {
       const res = await apiUpload("/api/assets/import/all", fd);
-      document.getElementById("asset-import-modal")?.classList.add("hidden");
+      closeModal("asset-import-modal");
       showToast(`자산 가져오기 완료: 태그 ${res.imported_profiles}개, 패키지 ${res.imported_packages}개 복원`, "ok");
       await loadAssetProfiles();
       loadStats();
@@ -2284,16 +2939,20 @@ function bindEvents() {
       showToast(err.message, "error");
     }
   });
-  on("asset-pkg-search", "input", () => loadSelectedAssetPackages());
+  let assetPkgSearchTimer = null;
+  on("asset-pkg-search", "input", () => {
+    clearTimeout(assetPkgSearchTimer);
+    assetPkgSearchTimer = setTimeout(() => loadSelectedAssetPackages(), 250);
+  });
   on("asset-close-pkg-btn", "click", () => {
     document.getElementById("asset-packages-card").classList.add("hidden");
   });
-  on("asset-reimport-btn", "click", () => {
+  on("asset-reimport-btn", "click", (e) => {
     if (!state.selectedAssetProfile) return;
     document.getElementById("reimport-profile-id").value = state.selectedAssetProfile.id;
     document.getElementById("reimport-modal-title").textContent = `🎯 ${state.selectedAssetProfile.tag} — rpm -qa 목록 갱신`;
     document.getElementById("reimport-rpm-text").value = "";
-    document.getElementById("reimport-modal").classList.remove("hidden");
+    openModal("reimport-modal", e.currentTarget);
   });
   on("reimport-form", "submit", async (e) => {
     e.preventDefault();
@@ -2307,7 +2966,7 @@ function bindEvents() {
         }),
       });
       showToast(`${res.tag} 갱신 완료 (${res.package_count}개 패키지)`, "ok");
-      document.getElementById("reimport-modal").classList.add("hidden");
+      closeModal("reimport-modal");
       await loadAssetProfiles();
       await loadSelectedAssetPackages();
       loadStats();
@@ -2316,30 +2975,169 @@ function bindEvents() {
     }
   });
 
+  on("asset-edit-form", "submit", async (e) => {
+    e.preventDefault();
+    const pid = document.getElementById("asset-edit-id").value;
+    const tag = document.getElementById("asset-edit-tag").value.trim();
+    const description = document.getElementById("asset-edit-desc").value.trim();
+    const enabled = document.getElementById("asset-edit-enabled").checked;
+    if (!tag) {
+      showToast("자산 태그명을 입력해 주세요.", "error");
+      return;
+    }
+    try {
+      const updated = await api(`/api/assets/${pid}`, {
+        method: "PUT",
+        body: JSON.stringify({ tag, description, enabled }),
+      });
+      closeModal("asset-edit-modal");
+      showToast(`자산 태그 '${updated.tag}' 수정 및 공지 재스캔 완료`, "ok");
+      if (state.selectedAssetProfile && state.selectedAssetProfile.id === Number(pid)) {
+        state.selectedAssetProfile.tag = updated.tag;
+        document.getElementById("asset-packages-title").textContent = `🎯 ${updated.tag} — 등록된 패키지 목록`;
+      }
+      await Promise.all([loadAssetProfiles(), loadChannels()]);
+      loadStats();
+      if (state.tab === "cve") loadCveList();
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  });
+
   // Feeds modal
-  on("open-add-feed-btn", "click", () => {
-    document.getElementById("feed-form").reset();
-    document.getElementById("feed-group").value = "사용자 정의";
-    document.getElementById("feed-modal").classList.remove("hidden");
+  on("open-add-feed-btn", "click", (e) => {
+    openFeedModal(null, e.currentTarget);
   });
   on("feed-form", "submit", async (e) => {
     e.preventDefault();
+    const feedId = document.getElementById("feed-id").value.trim();
+    const payload = {
+      name: document.getElementById("feed-name").value.trim(),
+      source_group: document.getElementById("feed-group").value.trim() || "사용자 정의",
+      url: document.getElementById("feed-url").value.trim(),
+      enabled: document.getElementById("feed-enabled").checked,
+    };
     try {
-      await api("/api/feeds", {
-        method: "POST",
-        body: JSON.stringify({
-          name: document.getElementById("feed-name").value.trim(),
-          source_group: document.getElementById("feed-group").value.trim() || "사용자 정의",
-          url: document.getElementById("feed-url").value.trim(),
-          enabled: true,
-        }),
+      await api(feedId ? `/api/feeds/${feedId}` : "/api/feeds", {
+        method: feedId ? "PUT" : "POST",
+        body: JSON.stringify(payload),
       });
-      document.getElementById("feed-modal").classList.add("hidden");
-      showToast("새 RSS 피드가 추가되었습니다.", "ok");
+      closeModal("feed-modal");
+      showToast(feedId ? "RSS 피드가 수정되었습니다." : "새 RSS 피드가 추가되었습니다.", "ok");
       await loadFeeds();
       loadStats();
     } catch (err) {
       showToast(err.message, "error");
+    }
+  });
+
+  // Triage bulk modal
+  let triagePatternTimer = null;
+  on("triage-scope", "change", () => previewTriageTags(true));
+  on("triage-pattern-mode", "change", () => previewTriageTags(true));
+  on("triage-pattern-input", "input", () => {
+    clearTimeout(triagePatternTimer);
+    triagePatternTimer = setTimeout(() => previewTriageTags(true), 200);
+  });
+  on("triage-select-matched-btn", "click", () => {
+    state.triageModal.selectedTags = new Set(state.triageModal.matchedTags || []);
+    renderTriageTagList();
+  });
+  on("triage-select-none-btn", "click", () => {
+    state.triageModal.selectedTags.clear();
+    renderTriageTagList();
+  });
+  on("triage-form", "submit", async (e) => {
+    e.preventDefault();
+    const selectedTags = Array.from(state.triageModal.selectedTags);
+    if (!selectedTags.length) {
+      showToast("조치 상태를 변경할 자산 태그를 하나 이상 선택해 주세요.", "error");
+      return;
+    }
+    const status = document.getElementById("triage-status-select").value;
+    const rawNote = document.getElementById("triage-note-input").value;
+    const note = rawNote.trim() ? rawNote.trim() : null;
+    const btn = document.getElementById("triage-submit-btn");
+    if (btn) btn.disabled = true;
+    try {
+      const res = await api("/api/triage/bulk", {
+        method: "POST",
+        body: JSON.stringify({
+          cve_ids: state.triageModal.cveIds,
+          asset_tags: selectedTags,
+          pattern: state.triageModal.pattern || "",
+          mode: state.triageModal.mode || "auto",
+          scope: state.triageModal.scope || "impacted_only",
+          status,
+          note,
+        }),
+      });
+      const updatedCves = [...state.triageModal.cveIds];
+      closeModal("triage-modal");
+      if (updatedCves.length > 1) {
+        state.selectedCveIds.clear();
+      }
+      showToast(`조치 상태 저장 완료 (${res.updated_count}건 업데이트)`, "ok");
+      await Promise.all([loadStats(), loadAssetProfiles()]);
+      if (state.tab === "cve") {
+        await loadCveList();
+      }
+      if (state.currentCve && updatedCves.includes(state.currentCve.cve_id)) {
+        const refreshed = await api(`/api/cve/${encodeURIComponent(state.currentCve.cve_id)}?refresh=false`);
+        state.currentCve = refreshed;
+        renderCveDetail(refreshed);
+      }
+    } catch (err) {
+      showToast(err.message, "error");
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+
+  // Manual Dispatch Channel Picker modal
+  on("dispatch-select-active-btn", "click", () => {
+    document.querySelectorAll('#dispatch-channel-list input[name="dispatch-channel-id"]:not(:disabled)').forEach((cb) => {
+      cb.checked = true;
+    });
+  });
+  on("dispatch-select-none-btn", "click", () => {
+    document.querySelectorAll('#dispatch-channel-list input[name="dispatch-channel-id"]').forEach((cb) => {
+      cb.checked = false;
+    });
+  });
+  on("dispatch-form", "submit", async (e) => {
+    e.preventDefault();
+    const channelIds = Array.from(
+      document.querySelectorAll('#dispatch-channel-list input[name="dispatch-channel-id"]:checked:not(:disabled)'),
+    ).map((el) => Number(el.value));
+    if (!channelIds.length) {
+      showToast("발송할 활성 채널을 하나 이상 선택해 주세요.", "error");
+      return;
+    }
+    const btn = document.getElementById("dispatch-confirm-btn");
+    if (btn) btn.disabled = true;
+    try {
+      const target = state.dispatchModal;
+      const endpoint = target.type === "cve"
+        ? `/api/cve/${encodeURIComponent(target.cveId)}/dispatch`
+        : `/api/articles/${target.id}/dispatch`;
+      const res = await api(endpoint, {
+        method: "POST",
+        body: JSON.stringify({ channel_ids: channelIds }),
+      });
+      closeModal("dispatch-modal");
+      const sent = (res.results || []).filter((r) => r.status === "sent").length;
+      const failed = (res.results || []).filter((r) => r.status === "failed").length;
+      if (!res.results || !res.results.length) {
+        showToast("발송 가능한 활성 채널이 없습니다.", "error");
+      } else {
+        showToast(`수동 발송 완료: 성공 ${sent}건, 실패 ${failed}건`, failed ? "error" : "ok");
+      }
+      loadStats();
+    } catch (err) {
+      showToast(err.message, "error");
+    } finally {
+      if (btn) btn.disabled = false;
     }
   });
 
@@ -2462,7 +3260,7 @@ function bindEvents() {
         method: id ? "PUT" : "POST",
         body: JSON.stringify(body),
       });
-      document.getElementById("channel-modal").classList.add("hidden");
+      closeModal("channel-modal");
       showToast("알림 채널이 저장되었습니다.", "ok");
       await loadChannels();
       loadStats();
@@ -2547,7 +3345,7 @@ function bindEvents() {
   on("general-settings-form", "submit", async (e) => {
     e.preventDefault();
     try {
-      await api("/api/settings", {
+      const updated = await api("/api/settings", {
         method: "PUT",
         body: JSON.stringify({
           poll_interval_minutes: Number(document.getElementById("set-poll-interval").value),
@@ -2556,6 +3354,9 @@ function bindEvents() {
           skip_initial_sync_notifications: document.getElementById("set-skip-initial").checked,
           auto_cve_enrich: document.getElementById("set-auto-cve-enrich").checked,
           auto_cve_max_per_article: Number(document.getElementById("set-auto-cve-max").value || 5),
+          public_base_url: document.getElementById("set-public-base-url")?.value.trim() || "",
+          log_retention_days_ops: Number(document.getElementById("set-retention-ops")?.value ?? 90),
+          log_retention_days_security: Number(document.getElementById("set-retention-security")?.value ?? 365),
           ollama_enabled: document.getElementById("set-ollama-enabled").checked,
           ollama_base_url: document.getElementById("set-ollama-url").value,
           ollama_model: document.getElementById("set-ollama-model").value,
@@ -2563,9 +3364,28 @@ function bindEvents() {
           ollama_prompt: document.getElementById("set-ollama-prompt").value,
         }),
       });
+      const baseUrlEl = document.getElementById("set-public-base-url");
+      if (baseUrlEl) baseUrlEl.value = updated.public_base_url || "";
+      const opsEl = document.getElementById("set-retention-ops");
+      if (opsEl) opsEl.value = updated.log_retention_days_ops ?? 90;
+      const secEl = document.getElementById("set-retention-security");
+      if (secEl) secEl.value = updated.log_retention_days_security ?? 365;
       showToast("시스템 및 AI 설정이 저장되었습니다.", "ok");
     } catch (err) {
       showToast(err.message, "error");
+    }
+  });
+  on("run-log-cleanup-btn", "click", async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    try {
+      const res = await api("/api/logs/cleanup", { method: "POST" });
+      showToast(`로그 보존 주기 정리 완료: 총 ${res.total_deleted ?? 0}건 삭제`, "ok");
+      if (state.tab === "logs") await loadLogs();
+    } catch (err) {
+      showToast(err.message, "error");
+    } finally {
+      btn.disabled = false;
     }
   });
   on("test-ollama-btn", "click", async () => {
@@ -2687,8 +3507,8 @@ function bindEvents() {
     }
   });
 
-  on("open-asset-help-btn", "click", () => {
-    document.getElementById("asset-help-modal")?.classList.remove("hidden");
+  on("open-asset-help-btn", "click", (e) => {
+    openModal("asset-help-modal", e.currentTarget);
   });
 
   document.querySelectorAll("[data-copy-cmd]").forEach((btn) => {
@@ -2707,21 +3527,46 @@ function bindEvents() {
   // Modal close buttons
   document.querySelectorAll("[data-close]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      document.getElementById(btn.dataset.close)?.classList.add("hidden");
+      closeModal(btn.dataset.close);
     });
   });
 
-  // Close modal on backdrop click or Escape key
+  // Close modal on backdrop click or Escape key, plus Tab focus trap
   document.querySelectorAll(".modal").forEach((modalEl) => {
     modalEl.addEventListener("click", (e) => {
       if (e.target === modalEl) {
-        modalEl.classList.add("hidden");
+        closeModal(modalEl.id);
       }
     });
   });
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
-      document.querySelectorAll(".modal:not(.hidden)").forEach((m) => m.classList.add("hidden"));
+      if (!closeTopModal()) {
+        const sidebar = document.getElementById("app-sidebar");
+        if (sidebar?.classList.contains("open")) {
+          setMobileDrawerOpen(false);
+          document.getElementById("mobile-menu-btn")?.focus();
+        }
+      }
+      return;
+    }
+    if (e.key === "Tab") {
+      const openModals = Array.from(document.querySelectorAll(".modal:not(.hidden)"));
+      if (!openModals.length) return;
+      const topModal = openModals[openModals.length - 1];
+      const focusables = getModalFocusableElements(topModal);
+      if (!focusables.length) return;
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      if (e.shiftKey) {
+        if (document.activeElement === first || !topModal.contains(document.activeElement)) {
+          e.preventDefault();
+          last.focus();
+        }
+      } else if (document.activeElement === last || !topModal.contains(document.activeElement)) {
+        e.preventDefault();
+        first.focus();
+      }
     }
   });
 

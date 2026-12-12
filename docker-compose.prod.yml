@@ -27,6 +27,7 @@ services:
       - OLLAMA_BASE_URL=${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
       - OLLAMA_MODEL=${OLLAMA_MODEL:-llama3.2}
       - NVD_API_KEY=${NVD_API_KEY:-}
+      - PUBLIC_BASE_URL=${PUBLIC_BASE_URL:-}
     volumes:
       - ./data:/app/data
     extra_hosts:

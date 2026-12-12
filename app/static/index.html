@@ -4,7 +4,8 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>VulnWatch — 보호나라 · KISA 보안 취약점 알림 봇 & 대시보드</title>
-  <link rel="stylesheet" href="/static/css/styles.css?v=20261212b" />
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg" />
+  <link rel="stylesheet" href="/static/css/styles.css?v=20261212d" />
 </head>
 <body>
   <!-- Auth Overlay (Setup / Login) -->
@@ -40,7 +41,8 @@
 
   <!-- Main Application Shell -->
   <div id="app-shell" class="app-shell hidden">
-    <aside class="sidebar">
+    <div id="sidebar-backdrop" class="sidebar-backdrop hidden" aria-hidden="true"></div>
+    <aside id="app-sidebar" class="sidebar" aria-label="주 내비게이션">
       <div class="sidebar-brand">
         <span class="logo-shield">🛡️</span>
         <div>
@@ -98,12 +100,23 @@
     <div class="main-area">
       <header class="topbar">
         <div class="topbar-left">
-          <h1 id="page-title">보안 피드 대시보드</h1>
+          <div class="topbar-title-row">
+            <button
+              type="button"
+              id="mobile-menu-btn"
+              class="btn btn-secondary btn-sm mobile-menu-btn"
+              aria-label="사이드바 메뉴 토글"
+              title="사이드바 슬라이드 접기 / 펼치기"
+              aria-expanded="false"
+              aria-controls="app-sidebar"
+            >☰</button>
+            <h1 id="page-title">보안 피드 대시보드</h1>
+          </div>
           <span id="last-sync-label" class="muted small">마지막 동기화: 확인 중...</span>
         </div>
         <div class="topbar-right">
           <form id="quick-cve-form" class="quick-cve-form">
-            <input id="quick-cve-input" type="text" placeholder="빠른 CVE 조회 (예: CVE-2024-3094)" />
+            <input id="quick-cve-input" type="text" aria-label="빠른 CVE 번호 조회" placeholder="빠른 CVE 조회 (예: CVE-2024-3094)" />
             <button type="submit" class="btn btn-secondary btn-sm">CVE 조회</button>
           </form>
           <button id="sync-all-btn" class="btn btn-primary">⟳ 전체 RSS 수집</button>
@@ -145,7 +158,7 @@
               <button class="pill" data-source="사용자 정의">사용자 정의</button>
             </div>
             <div class="toolbar-controls">
-              <select id="asset-tag-filter" class="select-input">
+              <select id="asset-tag-filter" class="select-input" aria-label="자산 태그 필터">
                 <option value="">모든 자산 태그</option>
                 <option value="__ANY__">🎯 내 자산 영향 공지만</option>
               </select>
@@ -153,7 +166,7 @@
                 <input type="checkbox" id="urgent-only-toggle" />
                 <span>🚨 긴급만</span>
               </label>
-              <input id="article-search-input" type="search" class="search-input" placeholder="제목, 본문, CVE 검색..." />
+              <input id="article-search-input" type="search" class="search-input" aria-label="보안 공지 검색" placeholder="제목, 본문, CVE, 자산 검색 (예: gpu*)..." />
             </div>
           </div>
 
@@ -163,11 +176,34 @@
 
         <!-- TAB 2: CVE ANALYZER -->
         <section id="tab-cve" class="tab-panel">
+          <div class="kpi-grid" id="cve-kpi-grid">
+            <button type="button" class="kpi-card log-kpi-card" data-cve-kpi="all" title="클릭하여 전체 CVE 보기">
+              <div class="kpi-label">탐지된 전체 CVE</div>
+              <div id="cve-kpi-total" class="kpi-value">0</div>
+              <div id="cve-kpi-total-sub" class="kpi-sub">내 자산 영향: 총 0건</div>
+            </button>
+            <button type="button" class="kpi-card kpi-danger log-kpi-card" data-cve-kpi="critical" title="클릭하여 CRITICAL 취약점 필터">
+              <div class="kpi-label">🚨 고위험 (CRITICAL · HIGH)</div>
+              <div id="cve-kpi-high" class="kpi-value">0</div>
+              <div id="cve-kpi-high-sub" class="kpi-sub">CRITICAL 0건 · HIGH 0건</div>
+            </button>
+            <button type="button" class="kpi-card kpi-accent log-kpi-card" data-cve-kpi="unresolved" title="클릭하여 미조치 자산 영향 CVE만 보기">
+              <div class="kpi-label">🎯 미조치 자산 영향 CVE</div>
+              <div id="cve-kpi-unresolved" class="kpi-value">0</div>
+              <div id="cve-kpi-unresolved-sub" class="kpi-sub">미조치 자산×CVE 0건</div>
+            </button>
+            <button type="button" class="kpi-card kpi-success log-kpi-card" data-cve-kpi="resolved" title="클릭하여 조치 완료된 CVE 보기">
+              <div class="kpi-label">✅ 조치 완료 CVE</div>
+              <div id="cve-kpi-resolved" class="kpi-value">0</div>
+              <div id="cve-kpi-resolved-sub" class="kpi-sub">패치 · 백포트 · 예외 0건</div>
+            </button>
+          </div>
+
           <div class="card cve-search-card">
             <h3>🔍 특정 CVE 번호 직접 조회 · 한국어 요약</h3>
             <p class="muted small">NIST NVD API 2.0, CVE.org, 수집된 보호나라·KISA 공지 및 등록된 <code>rpm -qa</code> 자산 태그를 통합 분석합니다.</p>
             <form id="cve-lookup-form" class="inline-form">
-              <input id="cve-lookup-input" type="text" placeholder="CVE 번호 입력 (예: CVE-2024-3094, CVE-2021-44228)" required />
+              <input id="cve-lookup-input" type="text" aria-label="CVE 번호 직접 입력" placeholder="CVE 번호 입력 (예: CVE-2024-3094, CVE-2021-44228)" required />
               <button type="submit" class="btn btn-primary">조회 및 요약</button>
             </form>
           </div>
@@ -181,17 +217,48 @@
                 <p class="muted small">보호나라 · KNVD · KISA RSS 피드에서 자동 추출되었거나 직접 조회한 CVE 목록입니다.</p>
               </div>
               <div class="inline-actions">
-                <select id="cve-asset-tag-filter" class="select-input">
+                <select id="cve-asset-tag-filter" class="select-input" aria-label="CVE 자산 태그 필터">
                   <option value="">모든 자산 태그</option>
                   <option value="__ANY__">🎯 내 자산 영향 CVE만</option>
                 </select>
+                <select id="cve-severity-filter" class="select-input" aria-label="CVSS 심각도 필터">
+                  <option value="">모든 심각도</option>
+                  <option value="CRITICAL">CRITICAL</option>
+                  <option value="HIGH">HIGH</option>
+                  <option value="MEDIUM">MEDIUM</option>
+                  <option value="LOW">LOW</option>
+                  <option value="NONE">NONE</option>
+                  <option value="UNKNOWN">UNKNOWN</option>
+                </select>
+                <select id="cve-triage-filter" class="select-input" aria-label="조치 상태 필터">
+                  <option value="">모든 조치 상태</option>
+                  <option value="unresolved">미조치 (미확인 · 진행 중)</option>
+                  <option value="resolved">조치 완료 전체</option>
+                  <option value="open">미확인 (open)</option>
+                  <option value="in_progress">조치 중 (in_progress)</option>
+                  <option value="patched">패치 완료 (patched)</option>
+                  <option value="backported">백포트 (backported)</option>
+                  <option value="accepted_risk">위험 수용 (accepted_risk)</option>
+                  <option value="false_positive">오탐 (false_positive)</option>
+                </select>
+                <select id="cve-sort-select" class="select-input" aria-label="CVE 정렬 기준">
+                  <option value="latest">최신 공지순</option>
+                  <option value="cvss_desc">CVSS 높은순</option>
+                  <option value="cvss_asc">CVSS 낮은순</option>
+                  <option value="unresolved_desc">미조치 자산 많은순</option>
+                </select>
+                <label class="checkbox-inline">
+                  <input type="checkbox" id="cve-hide-resolved-toggle" />
+                  <span>조치완료 숨김</span>
+                </label>
+                <button type="button" id="cve-bulk-triage-btn" class="btn btn-secondary btn-sm hidden">🛠️ 선택 CVE 일괄 조치</button>
                 <div class="col-picker-wrap">
                   <button type="button" id="cve-col-picker-btn" class="btn btn-secondary btn-sm">⚙️ 컬럼 선택</button>
                   <div id="cve-col-picker-menu" class="col-picker-menu hidden"></div>
                 </div>
                 <button id="cve-batch-cvss-btn" class="btn btn-secondary btn-sm" title="미조회(UNKNOWN) CVE의 CVSS 점수 및 영향 버전을 NVD/CVE.org에서 일괄 수집">⚡ CVSS 일괄 조회</button>
                 <button id="cve-batch-summary-btn" class="btn btn-primary btn-sm" title="미요약 CVE의 한국어 요약을 일괄 생성">🧠 요약 일괄 생성</button>
-                <input id="cve-list-search" type="search" class="search-input" placeholder="CVE 번호·패키지·자산 검색..." />
+                <input id="cve-list-search" type="search" class="search-input" aria-label="CVE 목록 검색" placeholder="CVE·패키지·자산 검색 (예: gpu*, /정규식/)..." />
               </div>
             </div>
             <div id="cve-batch-banner" class="batch-banner hidden">
@@ -204,6 +271,7 @@
               </div>
             </div>
             <div id="cve-table-wrap" class="table-wrap"></div>
+            <div id="cve-pagination" class="pagination"></div>
           </div>
         </section>
 
@@ -274,7 +342,7 @@
                 <p id="asset-packages-sub" class="muted small"></p>
               </div>
               <div class="inline-actions">
-                <input id="asset-pkg-search" type="search" class="search-input" placeholder="패키지 검색..." />
+                <input id="asset-pkg-search" type="search" class="search-input" aria-label="패키지 검색" placeholder="패키지 검색..." />
                 <a id="asset-export-txt-btn" class="btn btn-secondary btn-sm" href="#" download>⬇ TXT</a>
                 <a id="asset-export-csv-btn" class="btn btn-secondary btn-sm" href="#" download>⬇ CSV</a>
                 <button id="asset-reimport-btn" class="btn btn-secondary btn-sm">rpm -qa 갱신</button>
@@ -324,7 +392,7 @@
                 <button type="button" class="pill" data-status="blocked">차단됨 <span id="bot-cnt-blocked">(0)</span></button>
               </div>
               <div class="toolbar-controls">
-                <select id="bot-user-platform-filter" class="select-input">
+                <select id="bot-user-platform-filter" class="select-input" aria-label="봇 사용자 플랫폼 필터">
                   <option value="">전체 플랫폼</option>
                   <option value="telegram">Telegram</option>
                   <option value="discord">Discord</option>
@@ -429,9 +497,9 @@
                 <button type="button" class="pill" data-log-tab="bot_commands">🤖 봇 명령어</button>
               </div>
               <div class="toolbar-controls">
-                <select id="log-status-filter" class="select-input"></select>
-                <select id="log-secondary-filter" class="select-input"></select>
-                <input id="log-search-input" type="search" class="search-input" placeholder="검색어 입력..." />
+                <select id="log-status-filter" class="select-input" aria-label="로그 상태 필터"></select>
+                <select id="log-secondary-filter" class="select-input" aria-label="로그 세부 필터"></select>
+                <input id="log-search-input" type="search" class="search-input" aria-label="로그 검색" placeholder="검색어 입력..." />
               </div>
             </div>
 
@@ -530,6 +598,26 @@
                 <span>공지 1건당 자동 CVE 분석 최대 개수 (1~20)</span>
                 <input id="set-auto-cve-max" type="number" min="1" max="20" value="5" />
               </label>
+              <label class="field">
+                <span>외부 대시보드 기본 URL (<code>PUBLIC_BASE_URL</code> — 메신저 알림 딥링크용, 선택)</span>
+                <input id="set-public-base-url" type="url" placeholder="https://vulnwatch.example.com" />
+              </label>
+
+              <hr class="divider" />
+              <h3>🧹 로그 자동 보존 주기 (일)</h3>
+              <div class="form-row-2">
+                <label class="field">
+                  <span>운영 로그 보존 기간 (발송·수집·봇, 0=영구 또는 7~3650)</span>
+                  <input id="set-retention-ops" type="number" min="0" max="3650" value="90" />
+                </label>
+                <label class="field">
+                  <span>보안 로그 보존 기간 (인증·감사, 0=영구 또는 7~3650)</span>
+                  <input id="set-retention-security" type="number" min="0" max="3650" value="365" />
+                </label>
+              </div>
+              <div class="inline-actions">
+                <button type="button" id="run-log-cleanup-btn" class="btn btn-secondary btn-sm">🧹 지금 보존 주기 정리 실행</button>
+              </div>
 
               <hr class="divider" />
               <h3>🧠 Ollama AI 3줄 요약 설정</h3>
@@ -574,7 +662,7 @@
 
                 <label class="field">
                   <span>재조회 대상 범위</span>
-                  <select id="admin-cve-scope" class="select-input">
+                  <select id="admin-cve-scope" class="select-input" aria-label="CVE 일괄 재조회 대상 범위">
                     <option value="all">모든 CVE (수집 · 캐시 전체)</option>
                     <option value="date_range">특정 기간 CVE (게시일 기준)</option>
                     <option value="selected">직접 선택한 CVE</option>
@@ -594,7 +682,7 @@
 
                 <div id="admin-cve-select-box" class="form-stack hidden">
                   <div class="inline-actions">
-                    <input id="admin-cve-picker-search" type="search" class="search-input" style="flex:1" placeholder="목록에서 CVE 검색..." />
+                    <input id="admin-cve-picker-search" type="search" class="search-input" aria-label="재조회 CVE 목록 검색" style="flex:1" placeholder="목록에서 CVE 검색..." />
                     <button type="button" id="admin-cve-select-all" class="btn btn-secondary btn-sm">전체 선택</button>
                     <button type="button" id="admin-cve-select-none" class="btn btn-ghost btn-sm">선택 해제</button>
                   </div>
@@ -703,14 +791,15 @@
     </div>
   </div>
 
-  <!-- Modal: Add RSS Feed -->
-  <div id="feed-modal" class="modal hidden">
+  <!-- Modal: Add / Edit RSS Feed -->
+  <div id="feed-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="feed-modal-title">
     <div class="modal-card">
       <div class="modal-header">
-        <h3>📡 사용자 정의 RSS 피드 추가</h3>
-        <button class="modal-close" data-close="feed-modal">&times;</button>
+        <h3 id="feed-modal-title">📡 사용자 정의 RSS 피드 추가</h3>
+        <button type="button" class="modal-close" data-close="feed-modal" aria-label="닫기">&times;</button>
       </div>
       <form id="feed-form" class="form-stack">
+        <input id="feed-id" type="hidden" />
         <label class="field">
           <span>피드 이름 *</span>
           <input id="feed-name" type="text" required placeholder="예: CISA Advisories" />
@@ -723,20 +812,24 @@
           <span>RSS URL *</span>
           <input id="feed-url" type="url" required placeholder="https://..." />
         </label>
+        <label class="checkbox-inline">
+          <input id="feed-enabled" type="checkbox" checked />
+          <span>피드 활성화</span>
+        </label>
         <div class="modal-footer">
           <button type="button" class="btn btn-ghost" data-close="feed-modal">취소</button>
-          <button type="submit" class="btn btn-primary">피드 추가</button>
+          <button id="feed-submit-btn" type="submit" class="btn btn-primary">피드 추가</button>
         </div>
       </form>
     </div>
   </div>
 
   <!-- Modal: Add / Edit Channel -->
-  <div id="channel-modal" class="modal hidden">
+  <div id="channel-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="channel-modal-title">
     <div class="modal-card modal-lg">
       <div class="modal-header">
         <h3 id="channel-modal-title">🤖 알림 채널 추가</h3>
-        <button class="modal-close" data-close="channel-modal">&times;</button>
+        <button type="button" class="modal-close" data-close="channel-modal" aria-label="닫기">&times;</button>
       </div>
       <form id="channel-form" class="form-stack">
         <input id="ch-id" type="hidden" />
@@ -867,11 +960,11 @@
   </div>
 
   <!-- Modal: Import All Assets JSON -->
-  <div id="asset-import-modal" class="modal hidden">
+  <div id="asset-import-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="asset-import-modal-title">
     <div class="modal-card">
       <div class="modal-header">
-        <h3>⬆ 전체 자산 JSON 가져오기</h3>
-        <button class="modal-close" data-close="asset-import-modal">&times;</button>
+        <h3 id="asset-import-modal-title">⬆ 전체 자산 JSON 가져오기</h3>
+        <button type="button" class="modal-close" data-close="asset-import-modal" aria-label="닫기">&times;</button>
       </div>
       <form id="asset-import-form" class="form-stack">
         <p class="muted small"><code>⬇ 전체 JSON</code>으로 내보낸 백업 파일(<code>vulnwatch_assets_backup.json</code>) 또는 개별 자산 JSON 파일을 선택하세요.</p>
@@ -881,7 +974,7 @@
         </div>
         <label class="field">
           <span>가져오기 방식</span>
-          <select id="asset-import-mode" class="select-input">
+          <select id="asset-import-mode" class="select-input" aria-label="가져오기 방식">
             <option value="merge">병합 (기존 태그 유지, 같은 태그만 새 목록으로 갱신)</option>
             <option value="replace">전체 교체 (기존 자산 태그를 모두 지우고 파일로 복원)</option>
           </select>
@@ -895,11 +988,11 @@
   </div>
 
   <!-- Modal: Re-import rpm -qa -->
-  <div id="reimport-modal" class="modal hidden">
+  <div id="reimport-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="reimport-modal-title">
     <div class="modal-card">
       <div class="modal-header">
         <h3 id="reimport-modal-title">rpm -qa 목록 갱신</h3>
-        <button class="modal-close" data-close="reimport-modal">&times;</button>
+        <button type="button" class="modal-close" data-close="reimport-modal" aria-label="닫기">&times;</button>
       </div>
       <form id="reimport-form" class="form-stack">
         <input id="reimport-profile-id" type="hidden" />
@@ -991,7 +1084,130 @@ nginx:1.27.3</pre>
     </div>
   </div>
 
-  <div id="toast-container" class="toast-container"></div>
-  <script src="/static/js/app.js?v=20261212b"></script>
+  <!-- Modal: Bulk Triage -->
+  <div id="triage-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="triage-modal-title">
+    <div class="modal-card modal-lg">
+      <div class="modal-header">
+        <h3 id="triage-modal-title">🛠️ 취약점 조치 상태 일괄 관리</h3>
+        <button type="button" class="modal-close" data-close="triage-modal" aria-label="닫기">&times;</button>
+      </div>
+      <form id="triage-form" class="form-stack">
+        <div id="triage-cve-summary" class="preview-box"></div>
+        <div class="form-row-2">
+          <label class="field">
+            <span>자산 대상 범위</span>
+            <select id="triage-scope" class="select-input" aria-label="자산 대상 범위">
+              <option value="impacted_only">영향 받는 자산 태그만</option>
+              <option value="all_assets">등록된 모든 자산 태그</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>태그 매칭 방식</span>
+            <select id="triage-pattern-mode" class="select-input" aria-label="태그 매칭 방식">
+              <option value="auto">자동 감지 (기본/와일드카드 */? · /정규식/)</option>
+              <option value="wildcard">와일드카드 (*, ?)</option>
+              <option value="regex">정규식 (Regex)</option>
+              <option value="contains">부분 문자열 포함</option>
+            </select>
+          </label>
+        </div>
+
+        <label class="field">
+          <span>자산 태그 검색 · 패턴 (예: <code>gpu-*</code>, <code>v4.0.*-ccvm</code>, <code>^v4\.0\.\d+-ccvm$</code>)</span>
+          <input id="triage-pattern-input" type="search" maxlength="200" aria-label="자산 태그 패턴 검색" placeholder="비워두면 범위 내 전체 태그 선택 (예: gpu-* 또는 ^gpu-node-0[1-3]$)" />
+        </label>
+
+        <div class="inline-actions" style="justify-content:space-between">
+          <span id="triage-preview-meta" class="muted small">대상 자산 태그를 불러오는 중...</span>
+          <div class="inline-actions">
+            <button type="button" id="triage-select-matched-btn" class="btn btn-secondary btn-sm">일치 태그 전체 선택</button>
+            <button type="button" id="triage-select-none-btn" class="btn btn-ghost btn-sm">선택 해제</button>
+          </div>
+        </div>
+
+        <div id="triage-tag-list" class="checkbox-grid" style="max-height:190px"></div>
+
+        <div class="form-row-2">
+          <label class="field">
+            <span>변경할 조치 상태 *</span>
+            <select id="triage-status-select" class="select-input" aria-label="변경할 조치 상태">
+              <option value="open">미확인 (open)</option>
+              <option value="in_progress">조치 중 (in_progress)</option>
+              <option value="patched">패치 완료 (patched)</option>
+              <option value="backported">벤더 백포트 (backported)</option>
+              <option value="accepted_risk">위험 수용 (accepted_risk)</option>
+              <option value="false_positive">오탐 / 해당없음 (false_positive)</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>조치 메모 (비워두면 기존 메모 유지)</span>
+            <input id="triage-note-input" type="text" maxlength="1000" placeholder="예: EL9 백포트 패치 적용 확인 (KB/티켓 번호)" />
+          </label>
+        </div>
+
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" data-close="triage-modal">취소</button>
+          <button id="triage-submit-btn" type="submit" class="btn btn-primary">조치 상태 일괄 저장</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: Manual Dispatch Channel Picker -->
+  <div id="dispatch-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="dispatch-modal-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="dispatch-modal-title">📤 수동 알림 발송 채널 선택</h3>
+        <button type="button" class="modal-close" data-close="dispatch-modal" aria-label="닫기">&times;</button>
+      </div>
+      <form id="dispatch-form" class="form-stack">
+        <div id="dispatch-target-summary" class="preview-box"></div>
+        <div class="inline-actions" style="justify-content:space-between">
+          <span class="muted small">활성 채널만 발송 대상으로 선택할 수 있습니다.</span>
+          <div class="inline-actions">
+            <button type="button" id="dispatch-select-active-btn" class="btn btn-secondary btn-sm">활성 전체 선택</button>
+            <button type="button" id="dispatch-select-none-btn" class="btn btn-ghost btn-sm">선택 해제</button>
+          </div>
+        </div>
+        <div id="dispatch-channel-list" class="checkbox-grid" style="max-height:220px"></div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" data-close="dispatch-modal">취소</button>
+          <button id="dispatch-confirm-btn" type="submit" class="btn btn-primary">선택 채널로 발송</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: Edit Asset Profile -->
+  <div id="asset-edit-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="asset-edit-modal-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="asset-edit-modal-title">✏️ 자산 태그 수정</h3>
+        <button type="button" class="modal-close" data-close="asset-edit-modal" aria-label="닫기">&times;</button>
+      </div>
+      <form id="asset-edit-form" class="form-stack">
+        <input id="asset-edit-id" type="hidden" />
+        <label class="field">
+          <span>자산 태그명 *</span>
+          <input id="asset-edit-tag" type="text" required maxlength="80" placeholder="예: v4.0.1-ccvm" />
+        </label>
+        <label class="field">
+          <span>설명 (선택)</span>
+          <input id="asset-edit-desc" type="text" maxlength="300" placeholder="예: CCVM 운영 서버 이미지" />
+        </label>
+        <label class="checkbox-inline">
+          <input id="asset-edit-enabled" type="checkbox" checked />
+          <span>자산 태그 활성화</span>
+        </label>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" data-close="asset-edit-modal">취소</button>
+          <button id="asset-edit-submit-btn" type="submit" class="btn btn-primary">저장 & 재스캔</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div id="toast-container" class="toast-container" role="status" aria-live="polite"></div>
+  <script src="/static/js/app.js?v=20261212d"></script>
 </body>
 </html>

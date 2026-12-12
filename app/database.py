@@ -9,7 +9,20 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from app.config import settings
-from app.security import SECRET_PREFIX, encrypt_secret, hash_password
+from app.security import SECRET_PREFIX, encrypt_secret, hash_password, sanitize_http_url
+
+TRIAGE_VALID_STATUSES: tuple[str, ...] = (
+    "open",
+    "in_progress",
+    "patched",
+    "backported",
+    "accepted_risk",
+    "false_positive",
+)
+TRIAGE_UNRESOLVED_STATUSES: frozenset[str] = frozenset({"open", "in_progress"})
+TRIAGE_RESOLVED_STATUSES: frozenset[str] = frozenset(
+    {"patched", "backported", "accepted_risk", "false_positive"}
+)
 
 DEFAULT_FEEDS: list[dict[str, Any]] = [
     {
@@ -88,15 +101,27 @@ class Database:
     def __init__(self, db_path: Path | None = None) -> None:
         self._db_path = db_path or settings.db_path
         self._lock = threading.RLock()
+        self._cve_cache_version: int = 0
+        self._cache_lock = threading.Lock()
 
     @property
     def db_path(self) -> Path:
         return self._db_path
 
+    def get_cve_cache_version(self) -> int:
+        with self._cache_lock:
+            return self._cve_cache_version
+
+    def bump_cve_cache_version(self) -> int:
+        with self._cache_lock:
+            self._cve_cache_version += 1
+            return self._cve_cache_version
+
     def configure(self, db_path: Path) -> None:
         self._db_path = Path(db_path).resolve()
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self.init_db()
+        self.bump_cve_cache_version()
 
     @contextmanager
     def connection(self) -> Iterator[sqlite3.Connection]:
@@ -330,6 +355,20 @@ class Database:
 
                 CREATE INDEX IF NOT EXISTS idx_bot_users_status ON bot_users(status);
                 CREATE INDEX IF NOT EXISTS idx_bot_users_platform ON bot_users(platform);
+
+                CREATE TABLE IF NOT EXISTS cve_asset_triage (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    cve_id TEXT NOT NULL,
+                    asset_tag TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'open',
+                    note TEXT NOT NULL DEFAULT '',
+                    updated_by TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL,
+                    UNIQUE(cve_id, asset_tag)
+                );
+                CREATE INDEX IF NOT EXISTS idx_triage_cve ON cve_asset_triage(cve_id);
+                CREATE INDEX IF NOT EXISTS idx_triage_tag ON cve_asset_triage(asset_tag);
+                CREATE INDEX IF NOT EXISTS idx_triage_status ON cve_asset_triage(status);
                 """
             )
 
@@ -372,6 +411,9 @@ class Database:
                 "skip_initial_sync_notifications": "true",
                 "auto_cve_enrich": "true",
                 "auto_cve_max_per_article": "5",
+                "public_base_url": settings.public_base_url,
+                "log_retention_days_ops": "90",
+                "log_retention_days_security": "365",
                 "channel_delivery_defaults": json.dumps(
                     {
                         "synology": {"send_interval_sec": 2.5, "retry_delay_sec": 3.0, "max_retries": 3},
@@ -426,6 +468,7 @@ class Database:
                         "INSERT INTO users (username, password_hash, salt, token_version, created_at) VALUES (?, ?, ?, 1, ?)",
                         (settings.admin_username, pw_hash, salt, now),
                     )
+        self.bump_cve_cache_version()
 
     # ---------- Settings helpers ----------
     def get_setting(self, key: str, default: str = "") -> str:
@@ -454,6 +497,62 @@ class Database:
                     "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                     (k, str(v)),
                 )
+
+    def get_public_base_url(self) -> str:
+        raw = self.get_setting("public_base_url", settings.public_base_url)
+        return sanitize_http_url(raw).rstrip("/")
+
+    def rename_asset_tag_references(
+        self,
+        conn: sqlite3.Connection,
+        old_tag: str,
+        new_tag: str,
+        updated_at: str,
+    ) -> dict[str, int]:
+        if not old_tag or not new_tag or old_tag == new_tag:
+            return {"channels_updated": 0, "triage_updated": 0}
+
+        channels_updated = 0
+        for ch_row in conn.execute("SELECT id, asset_tags_json FROM channels").fetchall():
+            tags = self.parse_json_field(ch_row["asset_tags_json"], [])
+            if not isinstance(tags, list) or old_tag not in tags:
+                continue
+            deduped: list[str] = []
+            seen: set[str] = set()
+            for item in tags:
+                val = new_tag if item == old_tag else str(item)
+                if val and val not in seen:
+                    seen.add(val)
+                    deduped.append(val)
+            conn.execute(
+                "UPDATE channels SET asset_tags_json = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(deduped, ensure_ascii=False), updated_at, ch_row["id"]),
+            )
+            channels_updated += 1
+
+        triage_updated = 0
+        triage_rows = conn.execute(
+            "SELECT id, cve_id FROM cve_asset_triage WHERE asset_tag = ?",
+            (old_tag,),
+        ).fetchall()
+        for row in triage_rows:
+            existing = conn.execute(
+                "SELECT id FROM cve_asset_triage WHERE cve_id = ? AND asset_tag = ?",
+                (row["cve_id"], new_tag),
+            ).fetchone()
+            if existing:
+                conn.execute("DELETE FROM cve_asset_triage WHERE id = ?", (row["id"],))
+            else:
+                conn.execute(
+                    "UPDATE cve_asset_triage SET asset_tag = ? WHERE id = ?",
+                    (new_tag, row["id"]),
+                )
+            triage_updated += 1
+
+        if channels_updated or triage_updated:
+            self.bump_cve_cache_version()
+
+        return {"channels_updated": channels_updated, "triage_updated": triage_updated}
 
     # ---------- User helpers ----------
     def has_any_user(self) -> bool:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -29,11 +30,13 @@ from app.routers import (
     feeds,
     logs,
     settings as settings_router,
+    triage,
     webhooks,
 )
+from app.services.activity_logger import cleanup_old_logs
 from app.services.notifiers.discord_bot import discord_bot_manager
 from app.services.notifiers.telegram import telegram_poller
-from app.services.rss_fetcher import sync_all_enabled_feeds
+from app.services.rss_fetcher import cancel_background_enrichment, sync_all_enabled_feeds
 
 logging.basicConfig(
     level=logging.INFO,
@@ -44,6 +47,16 @@ logger = logging.getLogger(__name__)
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 scheduler: AsyncIOScheduler | None = None
 POLL_JOB_ID = "vulnwatch_rss_poll"
+RETENTION_JOB_ID = "vulnwatch_log_retention"
+
+
+async def _scheduled_log_retention() -> None:
+    try:
+        result = await asyncio.to_thread(cleanup_old_logs)
+        if result.get("total_deleted", 0) > 0:
+            logger.info("Scheduled log retention cleanup deleted %d record(s): %s", result["total_deleted"], result)
+    except Exception as exc:
+        logger.exception("Scheduled log retention cleanup error: %s", exc)
 
 
 async def _scheduled_rss_poll() -> None:
@@ -89,6 +102,15 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         max_instances=1,
         coalesce=True,
     )
+    scheduler.add_job(
+        _scheduled_log_retention,
+        trigger="interval",
+        hours=24,
+        id=RETENTION_JOB_ID,
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True,
+    )
     scheduler.start()
     await telegram_poller.reload()
     await discord_bot_manager.reload()
@@ -96,6 +118,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         yield
     finally:
+        await cancel_background_enrichment()
         await telegram_poller.stop_all()
         await discord_bot_manager.stop_all()
         if scheduler is not None and scheduler.running:
@@ -200,6 +223,7 @@ app.include_router(feeds.router)
 app.include_router(articles.router)
 app.include_router(assets.router)
 app.include_router(cve.router)
+app.include_router(triage.router)
 app.include_router(channels.router)
 app.include_router(bot_users.router)
 app.include_router(logs.router)
@@ -222,6 +246,11 @@ NO_CACHE_HEADERS = {"Cache-Control": "no-cache, no-store, must-revalidate", "Pra
 @app.get("/", include_in_schema=False)
 def serve_spa_root() -> FileResponse:
     return FileResponse(STATIC_DIR / "index.html", headers=NO_CACHE_HEADERS)
+
+
+@app.get("/favicon.svg", include_in_schema=False)
+def serve_favicon() -> FileResponse:
+    return FileResponse(STATIC_DIR / "favicon.svg", media_type="image/svg+xml")
 
 
 @app.get("/{full_path:path}", include_in_schema=False)

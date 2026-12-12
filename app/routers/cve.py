@@ -2,9 +2,10 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 
+from app.database import TRIAGE_VALID_STATUSES
 from app.security import require_auth
 from app.services.activity_logger import record_audit_log
 from app.services.cve_service import cve_batch_manager, list_detected_cves, lookup_and_summarize_cve
@@ -25,19 +26,44 @@ class CveBatchRequest(BaseModel):
     date_to: str = Field(default="")
 
 
+_VALID_CVE_SEVERITIES = frozenset({"CRITICAL", "HIGH", "MEDIUM", "LOW", "NONE", "UNKNOWN"})
+
+
 @router.get("")
 def get_detected_cves(
+    response: Response,
     search: str = Query(default=""),
     asset_tag: str = Query(default=""),
     asset_impacted_only: bool = Query(default=False),
-    limit: int = Query(default=100, ge=1, le=500),
+    severity: str = Query(default=""),
+    triage: str = Query(default=""),
+    hide_resolved: bool = Query(default=False),
+    sort: str = Query(default="latest", pattern="^(latest|cvss_desc|cvss_asc|unresolved_desc)$"),
+    offset: int = Query(default=0, ge=0),
+    limit: int = Query(default=100, ge=1, le=1000),
 ) -> list[dict[str, Any]]:
-    return list_detected_cves(
+    sev_clean = severity.strip().upper()
+    if sev_clean and sev_clean not in _VALID_CVE_SEVERITIES:
+        raise HTTPException(status_code=400, detail=f"유효하지 않은 심각도 필터입니다: {severity}")
+
+    tri_clean = triage.strip().lower()
+    if tri_clean and tri_clean not in {"unresolved", "resolved"} and tri_clean not in TRIAGE_VALID_STATUSES:
+        raise HTTPException(status_code=400, detail=f"유효하지 않은 조치 상태 필터입니다: {triage}")
+
+    items, total = list_detected_cves(
         limit=limit,
         search=search,
         asset_tag=asset_tag,
         asset_impacted_only=asset_impacted_only,
+        severity=sev_clean,
+        triage=tri_clean,
+        hide_resolved=hide_resolved,
+        sort=sort,
+        offset=offset,
+        return_total=True,
     )
+    response.headers["X-Total-Count"] = str(total)
+    return items
 
 
 @router.get("/batch/status")

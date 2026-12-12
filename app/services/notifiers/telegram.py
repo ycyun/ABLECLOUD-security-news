@@ -3,8 +3,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 from typing import Any
+from urllib.parse import quote
 from weakref import WeakKeyDictionary
 
 import httpx
@@ -20,8 +22,126 @@ from app.services.delivery_policy import build_retry_schedule, parse_retry_after
 
 logger = logging.getLogger(__name__)
 
+TELEGRAM_MAX_MESSAGE_LEN = 4096
+
+_TG_HTML_TOKEN_RE = re.compile(r"<[^>]+>|&[A-Za-z0-9#]+;|.", re.DOTALL)
+_TG_OPEN_TAG_RE = re.compile(r"^<\s*([A-Za-z0-9-]+)(?=[\s>/])")
+_TG_CLOSE_TAG_RE = re.compile(r"^<\s*/\s*([A-Za-z0-9-]+)")
+_TG_VOID_TAGS = frozenset({"br", "hr", "img"})
+_TG_TRACKED_TAGS = frozenset({"b", "strong", "i", "em", "u", "ins", "s", "strike", "del", "code", "pre", "a", "blockquote", "tg-spoiler", "span"})
+
 _LOOP_BOT_LOCKS: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, asyncio.Lock]] = WeakKeyDictionary()
 _BOT_LAST_SENT: dict[str, float] = {}
+
+
+def truncate_plain_text(text: str, max_len: int) -> str:
+    """Truncate raw plain text cleanly before HTML escaping and tag wrapping."""
+    raw = text or ""
+    if max_len <= 0:
+        return ""
+    if len(raw) <= max_len:
+        return raw
+    if max_len == 1:
+        return "…"
+    trimmed = raw[: max_len - 1].rstrip()
+    return f"{trimmed}…" if trimmed else "…"
+
+
+def truncate_telegram_html(html_text: str, max_len: int = TELEGRAM_MAX_MESSAGE_LEN) -> str:
+    """Truncate Telegram HTML safely without splitting tags/entities or leaving unclosed tags."""
+    if not html_text or max_len <= 0:
+        return ""
+    if len(html_text) <= max_len:
+        return html_text
+    if max_len == 1:
+        return "…"
+
+    out: list[str] = []
+    open_tags: list[str] = []
+    current_len = 0
+    truncated = False
+
+    for match in _TG_HTML_TOKEN_RE.finditer(html_text):
+        tok = match.group(0)
+        next_tags = list(open_tags)
+
+        if tok.startswith("<") and tok.endswith(">"):
+            close_m = _TG_CLOSE_TAG_RE.match(tok)
+            if close_m:
+                tag_name = close_m.group(1).lower()
+                if tag_name in next_tags:
+                    idx = len(next_tags) - 1 - next_tags[::-1].index(tag_name)
+                    del next_tags[idx:]
+            elif not tok.rstrip().endswith("/>"):
+                open_m = _TG_OPEN_TAG_RE.match(tok)
+                if open_m:
+                    tag_name = open_m.group(1).lower()
+                    if tag_name not in _TG_VOID_TAGS and tag_name in _TG_TRACKED_TAGS:
+                        next_tags.append(tag_name)
+
+        closing_len = sum(len(f"</{t}>") for t in next_tags)
+        if current_len + len(tok) + closing_len + 1 > max_len:
+            truncated = True
+            break
+
+        out.append(tok)
+        open_tags = next_tags
+        current_len += len(tok)
+
+    if not truncated:
+        return html_text
+
+    prefix = "".join(out).rstrip()
+    closing_suffix = "".join(f"</{t}>" for t in reversed(open_tags))
+    if len(prefix) + 1 + len(closing_suffix) > max_len:
+        # Fallback guard in case of unusual whitespace/tag state
+        budget = max(0, max_len - 1 - len(closing_suffix))
+        prefix = prefix[:budget]
+    return f"{prefix}…{closing_suffix}"
+
+
+def _resolve_article_deep_url(article: dict[str, Any], public_base_url: str | None = None) -> str:
+    raw_base = db.get_public_base_url() if public_base_url is None else public_base_url
+    base_url = sanitize_http_url(raw_base).rstrip("/")
+    if not base_url:
+        return ""
+
+    first_cve = ""
+    for item in article.get("enriched_cves") or []:
+        if isinstance(item, dict) and item.get("cve_id"):
+            first_cve = str(item["cve_id"]).strip().upper()
+            if first_cve:
+                break
+    if not first_cve and article.get("cve_ids"):
+        for part in str(article.get("cve_ids")).split(","):
+            cand = part.strip().upper()
+            if cand:
+                first_cve = cand
+                break
+    if first_cve:
+        return sanitize_http_url(f"{base_url}/cve/{quote(first_cve, safe='')}")
+
+    first_tag = ""
+    for item in article.get("affected_assets") or []:
+        if isinstance(item, dict) and item.get("tag"):
+            first_tag = str(item["tag"]).strip()
+            if first_tag:
+                break
+    if first_tag:
+        return sanitize_http_url(f"{base_url}/?asset={quote(first_tag, safe='')}")
+
+    return sanitize_http_url(f"{base_url}/")
+
+
+def _resolve_cve_deep_url(raw_cve_id: str, public_base_url: str | None = None) -> str:
+    raw_base = db.get_public_base_url() if public_base_url is None else public_base_url
+    base_url = sanitize_http_url(raw_base).rstrip("/")
+    if not base_url:
+        return ""
+    cve_clean = (raw_cve_id or "").strip().upper()
+    if not cve_clean:
+        return sanitize_http_url(f"{base_url}/")
+    return sanitize_http_url(f"{base_url}/cve/{quote(cve_clean, safe='')}")
 
 
 def _get_bot_lock(bot_key: str) -> asyncio.Lock:
@@ -50,7 +170,11 @@ def _format_enriched_cve_badges(article: dict[str, Any]) -> str:
     return (article.get("cve_ids") or "").strip()
 
 
-def build_telegram_article_html(article: dict[str, Any]) -> str:
+def build_telegram_article_html(
+    article: dict[str, Any],
+    *,
+    public_base_url: str | None = None,
+) -> str:
     """Format a security advisory as safe Telegram HTML."""
     urgent = bool(article.get("is_urgent"))
     assets = article.get("affected_assets") or []
@@ -61,60 +185,111 @@ def build_telegram_article_html(article: dict[str, Any]) -> str:
     title = escape_html(article.get("title") or "")
     link = escape_html(sanitize_http_url(article.get("link")))
     pub = escape_html((article.get("published_at") or "")[:16].replace("T", " "))
+    deep_url = _resolve_article_deep_url(article, public_base_url)
 
-    lines = [f"{header_icon} <b>[{src}] {title}</b>"]
+    header_line = f"{header_icon} <b>[{src}] {title}</b>"
+    cve_badges = _format_enriched_cve_badges(article)
+    cve_line = f"\n🔖 <b>CVE:</b> <code>{escape_html(cve_badges)}</code>" if cve_badges else ""
+
+    footer_lines = [f"\n📅 {pub}"]
+    if link:
+        footer_lines.append(f"🔗 <a href=\"{link}\">국내 공지 원문 보기</a>")
+    if deep_url:
+        footer_lines.append(f"📊 <a href=\"{escape_html(deep_url)}\">VulnWatch 대시보드에서 보기</a>")
+
+    fixed_len = len(header_line) + len(cve_line) + sum(len(fl) + 1 for fl in footer_lines)
+    section_overhead = (45 if asset_report else 0) + 25
+    remaining_budget = max(0, TELEGRAM_MAX_MESSAGE_LEN - fixed_len - section_overhead)
+
+    raw_summary = (article.get("ai_summary") or article.get("raw_summary") or "").strip()
+    escaped_asset_len = 0
+    if asset_report:
+        reserved_summary = min(len(raw_summary), 400) if raw_summary else 0
+        asset_budget = max(0, remaining_budget - reserved_summary)
+        if asset_budget < len(asset_report):
+            asset_report = truncate_plain_text(asset_report, asset_budget)
+        escaped_asset_len = len(escape_html(asset_report))
+
+    if raw_summary:
+        summary_budget = min(750, max(0, remaining_budget - escaped_asset_len))
+        if summary_budget < len(raw_summary):
+            raw_summary = truncate_plain_text(raw_summary, summary_budget)
+
+    lines = [header_line]
     if asset_report:
         lines.append(f"\n🎯 <b>영향 받는 내 자산 및 조치 권고</b>\n{escape_html(asset_report)}")
-
-    cve_badges = _format_enriched_cve_badges(article)
-    if cve_badges:
-        lines.append(f"\n🔖 <b>CVE:</b> <code>{escape_html(cve_badges)}</code>")
-
-    summary = (article.get("ai_summary") or article.get("raw_summary") or "").strip()
-    if summary:
-        if len(summary) > 750:
-            summary = summary[:749].rstrip() + "…"
-        lines.append(f"\n🧠 <b>요약</b>\n{escape_html(summary)}")
-
-    lines.append(f"\n📅 {pub}")
-    if link:
-        lines.append(f"🔗 <a href=\"{link}\">국내 공지 원문 보기</a>")
-    return "\n".join(lines)
+    if cve_line:
+        lines.append(cve_line)
+    if raw_summary:
+        lines.append(f"\n🧠 <b>요약</b>\n{escape_html(raw_summary)}")
+    lines.extend(footer_lines)
+    return truncate_telegram_html("\n".join(lines), TELEGRAM_MAX_MESSAGE_LEN)
 
 
-def build_telegram_cve_html(cve_data: dict[str, Any]) -> str:
-    raw_cve_id = cve_data.get("cve_id") or ""
+def build_telegram_cve_html(
+    cve_data: dict[str, Any],
+    *,
+    public_base_url: str | None = None,
+) -> str:
+    raw_cve_id = str(cve_data.get("cve_id") or "").strip()
     cve_id = escape_html(raw_cve_id)
     score = cve_data.get("cvss_score")
     sev = escape_html(cve_data.get("cvss_severity") or "UNKNOWN")
     score_txt = f"{score:.1f} ({sev})" if isinstance(score, (int, float)) else sev
     asset_report = format_asset_impact_report(cve_data.get("affected_assets") or [])
-    summary = escape_html(cve_data.get("ai_summary") or cve_data.get("description") or "")
+    raw_summary = (cve_data.get("ai_summary") or cve_data.get("description") or "").strip()
     raw_nvd_url = sanitize_http_url(cve_data.get("nvd_url")) or f"https://nvd.nist.gov/vuln/detail/{raw_cve_id}"
     nvd_url = escape_html(raw_nvd_url)
+    deep_url = _resolve_cve_deep_url(raw_cve_id, public_base_url)
     related = cve_data.get("related_articles") or []
 
-    lines = [f"🔍 <b>[CVE 요약] {cve_id}</b> | CVSS: <b>{score_txt}</b>"]
-    if asset_report:
-        lines.append(f"\n🎯 <b>영향 받는 내 자산 및 조치 권고</b>\n{escape_html(asset_report)}")
-
+    header_line = f"🔍 <b>[CVE 요약] {cve_id}</b> | CVSS: <b>{escape_html(score_txt)}</b>"
+    related_lines: list[str] = []
     if related:
-        lines.append("\n📌 <b>국내 보호나라·KISA 관련 공지 (바로가기)</b>")
+        related_lines.append("\n📌 <b>국내 보호나라·KISA 관련 공지 (바로가기)</b>")
         for a in related[:5]:
             src = escape_html(a.get("source_group") or a.get("feed_name") or "국내공지")
             t = escape_html(a.get("title") or "")
             l = escape_html(sanitize_http_url(a.get("link")))
             dt = escape_html((a.get("published_at") or "")[:10])
             if l:
-                lines.append(f"▶ [{src}] <a href=\"{l}\"><b>{t}</b></a> ({dt})")
+                related_lines.append(f"▶ [{src}] <a href=\"{l}\"><b>{t}</b></a> ({dt})")
             else:
-                lines.append(f"▶ [{src}] <b>{t}</b> ({dt})")
+                related_lines.append(f"▶ [{src}] <b>{t}</b> ({dt})")
 
-    if summary:
-        lines.append(f"\n🧠 <b>요약</b>\n{summary}")
+    footer_lines = [f"\n🌐 <a href=\"{nvd_url}\">NVD 영문 원문 보기</a>"]
+    if deep_url:
+        footer_lines.append(f"📊 <a href=\"{escape_html(deep_url)}\">VulnWatch에서 상세/자산 영향 보기</a>")
 
-    lines.append(f"\n🌐 <a href=\"{nvd_url}\">NVD 영문 원문 보기</a>")
-    return "\n".join(lines)
+    fixed_len = (
+        len(header_line)
+        + sum(len(rl) + 1 for rl in related_lines)
+        + sum(len(fl) + 1 for fl in footer_lines)
+    )
+    section_overhead = (45 if asset_report else 0) + 25
+    remaining_budget = max(0, TELEGRAM_MAX_MESSAGE_LEN - fixed_len - section_overhead)
+
+    escaped_asset_len = 0
+    if asset_report:
+        reserved_summary = min(len(raw_summary), 400) if raw_summary else 0
+        asset_budget = max(0, remaining_budget - reserved_summary)
+        if asset_budget < len(asset_report):
+            asset_report = truncate_plain_text(asset_report, asset_budget)
+        escaped_asset_len = len(escape_html(asset_report))
+
+    if raw_summary:
+        summary_budget = max(0, remaining_budget - escaped_asset_len)
+        if summary_budget < len(raw_summary):
+            raw_summary = truncate_plain_text(raw_summary, summary_budget)
+
+    lines = [header_line]
+    if asset_report:
+        lines.append(f"\n🎯 <b>영향 받는 내 자산 및 조치 권고</b>\n{escape_html(asset_report)}")
+    lines.extend(related_lines)
+    if raw_summary:
+        lines.append(f"\n🧠 <b>요약</b>\n{escape_html(raw_summary)}")
+    lines.extend(footer_lines)
+    return truncate_telegram_html("\n".join(lines), TELEGRAM_MAX_MESSAGE_LEN)
 
 
 async def send_telegram_message(
@@ -136,6 +311,7 @@ async def send_telegram_message(
     retry_delays = build_retry_schedule(retry_delay_sec, max_retries)
     api_url = f"https://api.telegram.org/bot{token}/sendMessage"
     lock = _get_bot_lock(token)
+    safe_html_text = truncate_telegram_html(html_text, TELEGRAM_MAX_MESSAGE_LEN)
 
     async with lock:
         async with httpx.AsyncClient(timeout=15.0) as client:
@@ -156,7 +332,7 @@ async def send_telegram_message(
                             client=client,
                             json_body={
                                 "chat_id": cid,
-                                "text": html_text[:4096],
+                                "text": safe_html_text,
                                 "parse_mode": "HTML",
                                 "disable_web_page_preview": True,
                             },
@@ -257,7 +433,7 @@ async def process_telegram_update(upd: dict[str, Any], client: Any, base_url: st
                 client=client,
                 json_body={
                     "chat_id": chat_id,
-                    "text": escape_html(notice)[:4096],
+                    "text": truncate_telegram_html(escape_html(notice), TELEGRAM_MAX_MESSAGE_LEN),
                     "parse_mode": "HTML",
                     "disable_web_page_preview": True,
                 },
@@ -266,13 +442,14 @@ async def process_telegram_update(upd: dict[str, Any], client: Any, base_url: st
 
     try:
         reply = await handle_bot_command(text, fmt="telegram")
+        safe_reply = truncate_telegram_html(reply, TELEGRAM_MAX_MESSAGE_LEN)
         await safe_async_request(
             "POST",
             f"{base_url}/sendMessage",
             client=client,
             json_body={
                 "chat_id": chat_id,
-                "text": reply[:4096],
+                "text": safe_reply,
                 "parse_mode": "HTML",
                 "disable_web_page_preview": True,
             },

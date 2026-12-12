@@ -54,6 +54,7 @@ class Settings:
         self.ollama_base_url: str = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434").rstrip("/")
         self.ollama_model: str = os.getenv("OLLAMA_MODEL", "llama3.2").strip()
         self.nvd_api_key: str = os.getenv("NVD_API_KEY", "").strip()
+        self.public_base_url: str = os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/")
 
     def ensure_data_dir(self) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)

@@ -4,6 +4,7 @@ import asyncio
 import logging
 import time
 from typing import Any, Awaitable, Callable
+from urllib.parse import quote
 from weakref import WeakKeyDictionary
 
 import httpx
@@ -33,7 +34,55 @@ def _get_webhook_lock(url_key: str) -> asyncio.Lock:
     return lock
 
 
-def build_discord_article_payload(article: dict[str, Any]) -> dict[str, Any]:
+def _resolve_article_deep_url(article: dict[str, Any], public_base_url: str | None = None) -> str:
+    raw_base = db.get_public_base_url() if public_base_url is None else public_base_url
+    base_url = sanitize_http_url(raw_base).rstrip("/")
+    if not base_url:
+        return ""
+
+    first_cve = ""
+    for item in article.get("enriched_cves") or []:
+        if isinstance(item, dict) and item.get("cve_id"):
+            first_cve = str(item["cve_id"]).strip().upper()
+            if first_cve:
+                break
+    if not first_cve and article.get("cve_ids"):
+        for part in str(article.get("cve_ids")).split(","):
+            cand = part.strip().upper()
+            if cand:
+                first_cve = cand
+                break
+    if first_cve:
+        return sanitize_http_url(f"{base_url}/cve/{quote(first_cve, safe='')}")
+
+    first_tag = ""
+    for item in article.get("affected_assets") or []:
+        if isinstance(item, dict) and item.get("tag"):
+            first_tag = str(item["tag"]).strip()
+            if first_tag:
+                break
+    if first_tag:
+        return sanitize_http_url(f"{base_url}/?asset={quote(first_tag, safe='')}")
+
+    return sanitize_http_url(f"{base_url}/")
+
+
+def _resolve_cve_deep_url(raw_cve_id: str, public_base_url: str | None = None) -> str:
+    raw_base = db.get_public_base_url() if public_base_url is None else public_base_url
+    base_url = sanitize_http_url(raw_base).rstrip("/")
+    if not base_url:
+        return ""
+    cve_clean = (raw_cve_id or "").strip().upper()
+    if not cve_clean:
+        return sanitize_http_url(f"{base_url}/")
+    return sanitize_http_url(f"{base_url}/cve/{quote(cve_clean, safe='')}")
+
+
+def build_discord_article_payload(
+    article: dict[str, Any],
+    *,
+    public_base_url: str | None = None,
+) -> dict[str, Any]:
     """Build a Discord Webhook Embed JSON payload for a security advisory."""
     urgent = bool(article.get("is_urgent"))
     assets = article.get("affected_assets") or []
@@ -74,6 +123,10 @@ def build_discord_article_payload(article: dict[str, Any]) -> dict[str, Any]:
     if article.get("matched_keywords"):
         fields.append({"name": "매칭 키워드", "value": article["matched_keywords"][:200], "inline": True})
 
+    deep_url = _resolve_article_deep_url(article, public_base_url)
+    if deep_url:
+        fields.append({"name": "📊 VulnWatch 대시보드", "value": f"[대시보드에서 상세 보기]({deep_url})", "inline": False})
+
     embed = {
         "title": f"{title_prefix}{article.get('title', '')}"[:256],
         "url": sanitize_http_url(article.get("link")) or None,
@@ -88,7 +141,11 @@ def build_discord_article_payload(article: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def build_discord_cve_payload(cve_data: dict[str, Any]) -> dict[str, Any]:
+def build_discord_cve_payload(
+    cve_data: dict[str, Any],
+    *,
+    public_base_url: str | None = None,
+) -> dict[str, Any]:
     cve_id = cve_data.get("cve_id", "")
     score = cve_data.get("cvss_score")
     sev = (cve_data.get("cvss_severity") or "UNKNOWN").upper()
@@ -130,6 +187,10 @@ def build_discord_cve_payload(cve_data: dict[str, Any]) -> dict[str, Any]:
         )
 
     fields.append({"name": "🌐 NVD 영문 원문", "value": f"[{cve_id} NVD 상세 보기]({nvd_url})", "inline": False})
+
+    deep_url = _resolve_cve_deep_url(cve_id, public_base_url)
+    if deep_url:
+        fields.append({"name": "📊 VulnWatch 대시보드", "value": f"[상세 / 자산 영향 보기]({deep_url})", "inline": False})
 
     embed = {
         "title": f"🔍 [CVE 요약] {cve_id}",

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sqlite3
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
@@ -111,10 +112,13 @@ def update_feed(
             url = existing["url"]
         enabled = (1 if body.enabled else 0) if body.enabled is not None else existing["enabled"]
 
-        conn.execute(
-            "UPDATE feeds SET name = ?, source_group = ?, url = ?, enabled = ? WHERE id = ?",
-            (name, source_group, url, enabled, feed_id),
-        )
+        try:
+            conn.execute(
+                "UPDATE feeds SET name = ?, source_group = ?, url = ?, enabled = ? WHERE id = ?",
+                (name, source_group, url, enabled, feed_id),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise HTTPException(status_code=400, detail=f"피드를 수정할 수 없습니다(중복 URL 확인): {exc}") from exc
         row = conn.execute("SELECT * FROM feeds WHERE id = ?", (feed_id,)).fetchone()
     d = dict(row)
     d["enabled"] = bool(d["enabled"])
@@ -142,6 +146,7 @@ def delete_feed(
         cur = conn.execute("DELETE FROM feeds WHERE id = ?", (feed_id,))
         if cur.rowcount == 0:
             raise HTTPException(status_code=404, detail="피드를 찾을 수 없습니다.")
+    db.bump_cve_cache_version()
     record_audit_log(
         action="feed.delete",
         resource_type="feed",

@@ -4,6 +4,7 @@ import json
 import re
 from datetime import datetime, timezone
 from typing import Any
+from urllib.parse import quote
 
 from app.database import db
 from app.security import sanitize_http_url
@@ -111,6 +112,15 @@ async def handle_bot_command(raw_text: str, fmt: str = "plain") -> str:
       Telegram: /latest [N], /search <keyword>, /cve <CVE-YYYY-NNNN>, /asset <tag>, /urgent, /status, /help
       Discord & Synology Chat: !latest [N], !search <keyword>, !cve <CVE-YYYY-NNNN>, !asset <tag>, !urgent, !status, !help
     """
+    result = await _dispatch_bot_command(raw_text, fmt=fmt)
+    if fmt == "telegram":
+        from app.services.notifiers.telegram import TELEGRAM_MAX_MESSAGE_LEN, truncate_telegram_html
+
+        return truncate_telegram_html(result, TELEGRAM_MAX_MESSAGE_LEN)
+    return result
+
+
+async def _dispatch_bot_command(raw_text: str, fmt: str = "plain") -> str:
     prefix = command_prefix(fmt)
     text = _normalize_command_text(raw_text)
     if not text:
@@ -265,11 +275,15 @@ def _cmd_asset(tag_query: str, fmt: str) -> str:
                    f.name AS feed_name, f.source_group
             FROM articles a
             JOIN feeds f ON f.id = a.feed_id
-            WHERE a.affected_assets_json LIKE ?
+            WHERE EXISTS (
+                SELECT 1
+                FROM json_each(CASE WHEN json_valid(a.affected_assets_json) THEN a.affected_assets_json ELSE '[]' END) AS je
+                WHERE json_extract(je.value, '$.tag') = ?
+            )
             ORDER BY a.published_at DESC
             LIMIT 7
             """,
-            (f'%"{exact_tag}"%',),
+            (exact_tag,),
         ).fetchall()
     if not rows:
         return f"✅ '{exact_tag}' 자산 태그(패키지 {profile['package_count']}개)에 현재 영향을 주는 수집 공지가 없습니다."
@@ -295,6 +309,8 @@ async def _cmd_cve(raw_cve: str, fmt: str) -> str:
     asset_report = format_asset_impact_report(data.get("affected_assets") or [])
     summary = data.get("ai_summary") or data.get("description") or ""
     nvd_url = sanitize_http_url(data.get("nvd_url")) or f"https://nvd.nist.gov/vuln/detail/{cve_id}"
+    base_url = db.get_public_base_url()
+    deep_url = sanitize_http_url(f"{base_url}/cve/{quote(cve_id, safe='')}") if base_url else ""
     related = data.get("related_articles") or []
 
     if fmt == "telegram":
@@ -318,6 +334,8 @@ async def _cmd_cve(raw_cve: str, fmt: str) -> str:
                     lines.append(f"▶ [{src}] <b>{safe_title}</b> ({dt})")
         lines.append(f"\n🧠 <b>요약</b>\n{escape_html(summary)}")
         lines.append(f"\n🌐 <a href=\"{escape_html(nvd_url)}\">NVD 영문 원문 보기</a>")
+        if deep_url:
+            lines.append(f"📊 <a href=\"{escape_html(deep_url)}\">VulnWatch에서 상세/자산 영향 보기</a>")
         return "\n".join(lines)
 
     if fmt == "synology":
@@ -337,6 +355,8 @@ async def _cmd_cve(raw_cve: str, fmt: str) -> str:
                     lines.append(f"▶ [{src}] {title_txt} ({dt})")
         lines.append(f"\n🧠 요약\n{summary}")
         lines.append(f"\n🌐 NVD 원문: <{nvd_url}|NVD 상세 보기>")
+        if deep_url:
+            lines.append(f"📊 <{deep_url}|VulnWatch에서 상세/자산 영향 보기>")
         return "\n".join(lines)
 
     # discord / plain
@@ -356,6 +376,8 @@ async def _cmd_cve(raw_cve: str, fmt: str) -> str:
                 lines.append(f"▶ **[{src}]** {title_txt} `{dt}`")
     lines.append(f"\n🧠 **요약**\n{summary}")
     lines.append(f"\n🌐 [NVD 영문 원문 보기]({nvd_url})")
+    if deep_url:
+        lines.append(f"📊 [VulnWatch에서 상세/자산 영향 보기]({deep_url})")
     return "\n".join(lines)
 
 

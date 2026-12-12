@@ -22,6 +22,7 @@ from app.security import (
     validate_http_url,
 )
 from app.services.activity_logger import record_audit_log
+from app.services.cve_service import invalidate_detected_cves_cache
 from app.services.delivery_policy import get_platform_delivery_defaults, save_platform_delivery_defaults
 from app.services.summarizer import list_ollama_models
 
@@ -48,6 +49,9 @@ class SettingsUpdate(BaseModel):
     skip_initial_sync_notifications: bool | None = None
     auto_cve_enrich: bool | None = None
     auto_cve_max_per_article: int | None = None
+    public_base_url: str | None = None
+    log_retention_days_ops: int | None = None
+    log_retention_days_security: int | None = None
     channel_delivery_defaults: dict[str, dict[str, Any]] | None = None
 
 
@@ -74,6 +78,9 @@ def get_settings() -> dict[str, Any]:
         "skip_initial_sync_notifications": raw.get("skip_initial_sync_notifications", "true").lower() == "true",
         "auto_cve_enrich": raw.get("auto_cve_enrich", "true").lower() == "true",
         "auto_cve_max_per_article": int(raw.get("auto_cve_max_per_article", "5")),
+        "public_base_url": raw.get("public_base_url", settings.public_base_url),
+        "log_retention_days_ops": int(raw.get("log_retention_days_ops", "90") or "90"),
+        "log_retention_days_security": int(raw.get("log_retention_days_security", "365") or "365"),
         "channel_delivery_defaults": get_platform_delivery_defaults(),
     }
 
@@ -159,6 +166,25 @@ def update_settings(
         updates["auto_cve_enrich"] = "true" if body.auto_cve_enrich else "false"
     if body.auto_cve_max_per_article is not None:
         updates["auto_cve_max_per_article"] = str(max(1, min(20, int(body.auto_cve_max_per_article))))
+    if body.public_base_url is not None:
+        cleaned_base = body.public_base_url.strip().rstrip("/")
+        if cleaned_base:
+            try:
+                updates["public_base_url"] = validate_http_url(cleaned_base).rstrip("/")
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        else:
+            updates["public_base_url"] = ""
+    for retention_key in ("log_retention_days_ops", "log_retention_days_security"):
+        retention_val = getattr(body, retention_key)
+        if retention_val is not None:
+            days = int(retention_val)
+            if days < 0:
+                raise HTTPException(status_code=400, detail="로그 보존 기간은 0(영구 보존) 또는 7~3650일이어야 합니다.")
+            if days == 0:
+                updates[retention_key] = "0"
+            else:
+                updates[retention_key] = str(max(7, min(3650, days)))
     if body.nvd_api_key is not None and not is_masked_placeholder(body.nvd_api_key):
         cleaned_key = body.nvd_api_key.strip()
         updates["nvd_api_key"] = encrypt_secret(cleaned_key) if cleaned_key else ""
@@ -306,6 +332,7 @@ async def import_database(
         # Ensure any newer tables/settings exist after restoring an older backup
         db.init_db()
         db.bump_all_users_token_version()
+        invalidate_detected_cves_cache()
 
         # Reload scheduler interval and messenger workers cleanly
         from app.main import reschedule_poll_job

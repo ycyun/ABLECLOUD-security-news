@@ -225,27 +225,42 @@ def validate_session_against_db(token: str | None) -> dict[str, Any] | None:
     return {**payload, "u": user["username"]}
 
 
+_FORBIDDEN_URL_CHARS = frozenset('<>|"`\\')
+
+
+def _is_safe_http_url_chars(cleaned: str) -> bool:
+    """Validate that a trimmed URL has no control/whitespace/markup chars and has an http(s) hostname."""
+    if not cleaned:
+        return False
+    if any(ord(c) <= 0x20 or ord(c) == 0x7F for c in cleaned):
+        return False
+    if any(c in _FORBIDDEN_URL_CHARS for c in cleaned):
+        return False
+    try:
+        parsed = urlparse(cleaned)
+    except Exception:
+        return False
+    return (
+        parsed.scheme.lower() in {"http", "https"}
+        and bool(parsed.netloc)
+        and bool(parsed.hostname)
+    )
+
+
 def validate_http_url(url: str) -> str:
-    """Allow only http:// or https:// URLs with a valid hostname."""
-    cleaned = (url or "").strip()
-    parsed = urlparse(cleaned)
-    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+    """Allow only http:// or https:// URLs with a valid hostname and safe characters."""
+    cleaned = url.strip() if isinstance(url, str) else ""
+    if not _is_safe_http_url_chars(cleaned):
         raise ValueError("URL은 http:// 또는 https:// 형식이어야 합니다.")
     return cleaned
 
 
 def sanitize_http_url(url: str | None) -> str:
-    """Return url if it uses http:// or https:// with a non-empty netloc, else ''."""
-    cleaned = (url or "").strip()
-    if not cleaned:
+    """Return url if it uses http:// or https:// with a valid hostname and safe characters, else ''."""
+    cleaned = url.strip() if isinstance(url, str) else ""
+    if not _is_safe_http_url_chars(cleaned):
         return ""
-    try:
-        parsed = urlparse(cleaned)
-    except Exception:
-        return ""
-    if parsed.scheme.lower() in {"http", "https"} and parsed.netloc:
-        return cleaned
-    return ""
+    return cleaned
 
 
 def redact_sensitive_urls(text: str | None) -> str:
