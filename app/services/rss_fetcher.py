@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import calendar
 import hashlib
 import json
@@ -7,14 +8,15 @@ import logging
 import time
 from datetime import datetime, timezone
 from typing import Any
+from weakref import WeakKeyDictionary
 
 import feedparser
-import httpx
 
 from app.database import DEFAULT_URGENT_KEYWORDS, db, utc_now_iso
-from app.security import strip_html
+from app.network_policy import safe_async_request
+from app.security import sanitize_http_url, strip_html
 from app.services.activity_logger import record_sync_log
-from app.services.asset_matcher import match_text_against_assets
+from app.services.asset_matcher import match_text_against_assets, merge_asset_impacts
 from app.services.cve_service import extract_cve_ids, lookup_and_summarize_cve
 from app.services.filter_service import detect_urgent_keywords
 from app.services.summarizer import summarize_article
@@ -51,7 +53,7 @@ def parse_rss_xml(xml_bytes: bytes | str) -> list[dict[str, Any]]:
     entries: list[dict[str, Any]] = []
     for entry in parsed.entries:
         title = strip_html(getattr(entry, "title", "") or "", max_len=400)
-        link = (getattr(entry, "link", "") or "").strip()
+        link = sanitize_http_url(getattr(entry, "link", "") or "")
         if not title:
             continue
         raw_desc = (
@@ -73,33 +75,113 @@ def parse_rss_xml(xml_bytes: bytes | str) -> list[dict[str, Any]]:
 
 
 async def fetch_feed_xml(url: str, timeout: float = 15.0) -> bytes:
-    """Fetch RSS XML over HTTP(S) with graceful handling of gov site SSL/redirects."""
-    async with httpx.AsyncClient(timeout=timeout, follow_redirects=True, headers=RSS_HEADERS) as client:
-        resp = await client.get(url)
-        resp.raise_for_status()
-        return resp.content
+    """Fetch RSS XML over HTTP(S) with SSRF checks, manual redirect validation, and 5MB cap."""
+    resp = await safe_async_request(
+        "GET",
+        url,
+        timeout=timeout,
+        headers=RSS_HEADERS,
+        max_redirects=5,
+        max_bytes=5 * 1024 * 1024,
+    )
+    resp.raise_for_status()
+    return resp.content
 
 
-def _merge_asset_impacts(impact_lists: list[list[dict[str, Any]]]) -> list[dict[str, Any]]:
-    """Merge asset impacts across multiple CVEs for an article, preferring version_range matches."""
-    by_tag: dict[str, dict[str, dict[str, Any]]] = {}
-    tag_order: list[str] = []
-    for impacts in impact_lists:
-        for item in impacts:
-            tag = item.get("tag", "")
-            if not tag:
-                continue
-            if tag not in by_tag:
-                by_tag[tag] = {}
-                tag_order.append(tag)
-            for m in item.get("matches") or []:
-                prod = m.get("product") or m.get("package_name") or ""
-                if not prod:
-                    continue
-                existing = by_tag[tag].get(prod)
-                if not existing or (existing.get("match_type") != "version_range" and m.get("match_type") == "version_range"):
-                    by_tag[tag][prod] = m
-    return [{"tag": t, "matches": list(by_tag[t].values())} for t in tag_order if by_tag[t]]
+_merge_asset_impacts = merge_asset_impacts
+
+_BG_ENRICH_STATES: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, Any]] = WeakKeyDictionary()
+
+
+async def _background_enrichment_worker(state: dict[str, Any]) -> None:
+    queue: asyncio.Queue[tuple[dict[str, Any], int]] = state["queue"]
+    try:
+        while not queue.empty():
+            art, max_cves = queue.get_nowait()
+            try:
+                await _enrich_article_cves(art, max_cves=max_cves)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("Background CVE enrichment failed for article %s: %s", art.get("id"), exc)
+            finally:
+                queue.task_done()
+    except asyncio.CancelledError:
+        while not queue.empty():
+            try:
+                queue.get_nowait()
+                queue.task_done()
+            except asyncio.QueueEmpty:
+                break
+        raise
+
+
+def enqueue_background_article_enrichment(articles: list[dict[str, Any]], max_cves: int = 5) -> int:
+    """Queue CVE enrichment for newly synced articles in a sequential background task without notifications."""
+    targets = [art for art in (articles or []) if art and art.get("cve_ids")]
+    if not targets:
+        return 0
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        logger.warning("No running event loop; skipping background CVE enrichment for %d article(s)", len(targets))
+        return 0
+
+    state = _BG_ENRICH_STATES.get(loop)
+    if state is None:
+        state = {"queue": asyncio.Queue(), "task": None}
+        _BG_ENRICH_STATES[loop] = state
+
+    queue: asyncio.Queue[tuple[dict[str, Any], int]] = state["queue"]
+    for art in targets:
+        queue.put_nowait((art, max_cves))
+
+    task = state.get("task")
+    if task is None or task.done():
+        state["task"] = loop.create_task(_background_enrichment_worker(state))
+    return len(targets)
+
+
+async def wait_background_enrichment(timeout: float = 30.0) -> None:
+    """Await active background article CVE enrichment tasks on the current loop."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    deadline = time.monotonic() + max(0.0, timeout)
+    while True:
+        state = _BG_ENRICH_STATES.get(loop)
+        if not state:
+            return
+        task = state.get("task")
+        if task is None or task.done():
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise asyncio.TimeoutError("Background CVE enrichment wait timed out")
+        await asyncio.wait_for(asyncio.shield(task), timeout=remaining)
+
+
+async def cancel_background_enrichment() -> None:
+    """Cancel any active background article CVE enrichment task during shutdown."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    state = _BG_ENRICH_STATES.get(loop)
+    if not state:
+        return
+    queue: asyncio.Queue[tuple[dict[str, Any], int]] = state["queue"]
+    while not queue.empty():
+        try:
+            queue.get_nowait()
+            queue.task_done()
+        except asyncio.QueueEmpty:
+            break
+    task = state.get("task")
+    if task is not None and not task.done():
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 async def _enrich_article_cves(art: dict[str, Any], max_cves: int = 5) -> list[dict[str, Any]]:
@@ -161,6 +243,7 @@ async def _enrich_article_cves(art: dict[str, Any], max_cves: int = 5) -> list[d
                 art["id"],
             ),
         )
+    db.bump_cve_cache_version()
     return enriched_cves
 
 
@@ -252,9 +335,13 @@ async def ingest_feed_entries(
             (now, feed_id),
         )
 
+    if new_articles:
+        db.bump_cve_cache_version()
+
     should_send = notify and (was_initialized or not skip_initial)
     dispatched_count = 0
     enriched_cve_count = 0
+    queued_cve_enrich = 0
 
     if should_send and new_articles:
         # Process oldest-first so chat notifications arrive in chronological order
@@ -278,6 +365,10 @@ async def ingest_feed_entries(
             # 3. Dispatch to matching bot channels (including asset-impact filtered channels)
             results = await dispatch_article(art)
             dispatched_count += sum(1 for r in results if r.get("status") == "sent")
+    elif not should_send and new_articles and auto_cve_enrich:
+        enrich_targets = [art for art in reversed(new_articles) if art.get("cve_ids")]
+        if enrich_targets:
+            queued_cve_enrich = enqueue_background_article_enrichment(enrich_targets, max_cves=auto_cve_max)
 
     return {
         "feed_id": feed_id,
@@ -286,6 +377,7 @@ async def ingest_feed_entries(
         "fetched_entries": len(parsed_entries),
         "new_articles": len(new_articles),
         "enriched_cves": enriched_cve_count,
+        "queued_cve_enrich": queued_cve_enrich,
         "initial_sync_skipped_notify": (not was_initialized and skip_initial and len(new_articles) > 0),
         "dispatched": dispatched_count,
     }

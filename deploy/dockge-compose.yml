@@ -10,8 +10,8 @@ services:
     container_name: dockge
     restart: unless-stopped
     ports:
-      # 로컬/Tailscale 전용으로 묶으려면 "127.0.0.1:5001:5001" 로 변경하세요.
-      - "5001:5001"
+      # 로컬/Tailscale 전용 바인딩 (외부 노출 시 Tailscale Serve 사용 권장)
+      - "127.0.0.1:5001:5001"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - ./data:/app/data

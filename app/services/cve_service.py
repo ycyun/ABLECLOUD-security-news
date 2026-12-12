@@ -4,12 +4,22 @@ import asyncio
 import json
 import logging
 import re
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from weakref import WeakKeyDictionary
 
 import httpx
 
-from app.database import db, utc_now_iso
+from app.database import (
+    TRIAGE_RESOLVED_STATUSES,
+    TRIAGE_VALID_STATUSES,
+    db,
+    utc_now_iso,
+)
+from app.network_policy import safe_async_request
+from app.security import decrypt_secret_safe, sanitize_http_url
 from app.services.advisory_parser import fetch_boho_affected_products
 from app.services.asset_matcher import (
     _load_enabled_profiles,
@@ -19,6 +29,8 @@ from app.services.asset_matcher import (
     is_git_cpe_entry,
     match_cve_against_assets,
 )
+from app.services.delivery_policy import parse_retry_after_header
+from app.services.pattern_matcher import build_search_query_matcher
 from app.services.rpm_parser import PRODUCT_ALIASES, normalize_product_name
 from app.services.summarizer import extract_affected_products_with_ai, summarize_cve
 
@@ -28,6 +40,43 @@ CVE_REGEX = re.compile(r"\bCVE-\d{4}-\d{4,7}\b", re.IGNORECASE)
 NVD_API_URL = "https://services.nvd.nist.gov/rest/json/cves/2.0"
 CVEORG_API_URL = "https://cveawg.mitre.org/api/cve/{cve_id}"
 REDHAT_CVE_API_URL = "https://access.redhat.com/hydra/rest/securitydata/cve/{cve_id}.json"
+
+NVD_MIN_INTERVAL_NO_KEY = 6.2
+NVD_MIN_INTERVAL_WITH_KEY = 0.65
+NVD_RETRY_BACKOFFS = (2.0, 4.0, 8.0)
+
+_NVD_LOCKS: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = WeakKeyDictionary()
+_NVD_LOCKS_GUARD = threading.Lock()
+_NVD_LAST_REQUEST_AT: float = 0.0
+
+_DETECTED_CVE_CACHE: dict[str, Any] = {"key": None, "items": None}
+_DETECTED_CVE_CACHE_LOCK = threading.Lock()
+
+
+def _get_nvd_loop_lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    with _NVD_LOCKS_GUARD:
+        lock = _NVD_LOCKS.get(loop)
+        if lock is None:
+            lock = asyncio.Lock()
+            _NVD_LOCKS[loop] = lock
+        return lock
+
+
+def reset_nvd_rate_limit_state() -> None:
+    """Reset NVD rate-limiter state (intended for tests)."""
+    global _NVD_LAST_REQUEST_AT
+    with _NVD_LOCKS_GUARD:
+        _NVD_LOCKS.clear()
+    _NVD_LAST_REQUEST_AT = 0.0
+
+
+def invalidate_detected_cves_cache() -> None:
+    """Invalidate in-memory list_detected_cves cache and bump DB cache version."""
+    db.bump_cve_cache_version()
+    with _DETECTED_CVE_CACHE_LOCK:
+        _DETECTED_CVE_CACHE["key"] = None
+        _DETECTED_CVE_CACHE["items"] = None
 
 
 def extract_cve_ids(text: str | None) -> list[str]:
@@ -167,7 +216,7 @@ def parse_nvd_response(cve_id: str, data: dict[str, Any]) -> dict[str, Any] | No
     # References
     references: list[str] = []
     for ref in cve.get("references") or []:
-        url = (ref.get("url") or "").strip()
+        url = sanitize_http_url(ref.get("url"))
         if url and url not in references:
             references.append(url)
         if len(references) >= 8:
@@ -268,7 +317,13 @@ def parse_cveorg_response(cve_id: str, data: dict[str, Any]) -> dict[str, Any] |
             if cid and cid not in cwe_list:
                 cwe_list.append(cid)
 
-    references = [r.get("url") for r in (cna.get("references") or []) if r.get("url")][:8]
+    references: list[str] = []
+    for r in cna.get("references") or []:
+        url = sanitize_http_url(r.get("url"))
+        if url and url not in references:
+            references.append(url)
+        if len(references) >= 8:
+            break
     published = (data.get("cveMetadata") or {}).get("datePublished") or ""
 
     return {
@@ -324,6 +379,7 @@ def parse_redhat_response(cve_id: str, data: dict[str, Any]) -> dict[str, Any] |
         desc = (data.get("bugzilla") or {}).get("description") or ""
     if score is None and not desc and severity == "UNKNOWN":
         return None
+    rh_ref = sanitize_http_url(f"https://access.redhat.com/security/cve/{cve_id.lower()}")
     return {
         "cve_id": cve_id.upper(),
         "cvss_score": score,
@@ -332,39 +388,110 @@ def parse_redhat_response(cve_id: str, data: dict[str, Any]) -> dict[str, Any] |
         "cwe_ids": cwe,
         "description": desc,
         "affected_products": [],
-        "references": [f"https://access.redhat.com/security/cve/{cve_id.lower()}"],
+        "references": [rh_ref] if rh_ref else [],
         "source": "Red Hat Security Data",
         "published_at": data.get("public_date") or "",
     }
 
 
-async def fetch_external_cve(cve_id: str) -> dict[str, Any] | None:
+async def fetch_external_cve(
+    cve_id: str,
+    *,
+    client: httpx.AsyncClient | None = None,
+) -> dict[str, Any] | None:
     """Fetch CVE details from NVD API v2.0, supplementing/falling back with CVE.org (CNA+ADP)
     and Red Hat Security Data API when NVD lacks CVSS scores or affected version ranges."""
     headers = {"User-Agent": "VulnWatch-KISA-Bot/1.0"}
-    nvd_key = db.get_setting("nvd_api_key", "").strip()
+    nvd_key = decrypt_secret_safe(db.get_setting("nvd_api_key", "")).strip()
     if nvd_key:
         headers["apiKey"] = nvd_key
 
     result: dict[str, Any] | None = None
     sources_used: list[str] = []
 
-    async with httpx.AsyncClient(timeout=15.0, follow_redirects=True, headers=headers) as client:
-        # 1. Try NVD API 2.0
-        try:
-            resp = await client.get(NVD_API_URL, params={"cveId": cve_id})
+    async def _run_queries(active_client: httpx.AsyncClient, req_headers: dict[str, str] | None) -> None:
+        nonlocal result
+        global _NVD_LAST_REQUEST_AT
+
+        # 1. Try NVD API 2.0 with serialized rate-limit spacing & 429/5xx backoff retries
+        has_nvd_key = bool(nvd_key)
+        backoffs = NVD_RETRY_BACKOFFS
+        for attempt in range(1 + len(backoffs)):
+            resp: httpx.Response | None = None
+            req_exc: Exception | None = None
+
+            async with _get_nvd_loop_lock():
+                min_interval = NVD_MIN_INTERVAL_WITH_KEY if has_nvd_key else NVD_MIN_INTERVAL_NO_KEY
+                if _NVD_LAST_REQUEST_AT > 0:
+                    elapsed = time.monotonic() - _NVD_LAST_REQUEST_AT
+                    remaining = min_interval - elapsed
+                    if remaining > 0:
+                        await asyncio.sleep(remaining)
+                try:
+                    resp = await safe_async_request(
+                        "GET",
+                        NVD_API_URL,
+                        client=active_client,
+                        timeout=15.0,
+                        headers=req_headers,
+                        params={"cveId": cve_id},
+                        max_redirects=5,
+                        max_bytes=5 * 1024 * 1024,
+                    )
+                except Exception as exc:
+                    req_exc = exc
+                finally:
+                    _NVD_LAST_REQUEST_AT = time.monotonic()
+
+            if req_exc is not None:
+                logger.warning("NVD lookup failed for %s: %s", cve_id, req_exc)
+                break
+
+            assert resp is not None
             if resp.status_code == 200:
-                parsed = parse_nvd_response(cve_id, resp.json())
-                if parsed:
-                    result = parsed
-                    sources_used.append("NVD API 2.0")
-        except Exception as exc:
-            logger.warning("NVD lookup failed for %s: %s", cve_id, exc)
+                try:
+                    parsed = parse_nvd_response(cve_id, resp.json())
+                    if parsed:
+                        result = parsed
+                        sources_used.append("NVD API 2.0")
+                except Exception as exc:
+                    logger.warning("NVD parse failed for %s: %s", cve_id, exc)
+                break
+
+            is_rate_or_transient = (
+                resp.status_code == 429
+                or resp.status_code in {502, 503, 504}
+                or (resp.status_code == 403 and "rate" in (getattr(resp, "text", "") or "").lower())
+            )
+            if is_rate_or_transient and attempt < len(backoffs):
+                hdrs = getattr(resp, "headers", None)
+                retry_after = parse_retry_after_header(hdrs.get("Retry-After") if hdrs else None)
+                delay = max(float(backoffs[attempt]), retry_after or 0.0)
+                logger.warning(
+                    "NVD rate/transient status %s for %s (attempt %d/%d), retrying in %.2fs",
+                    resp.status_code,
+                    cve_id,
+                    attempt + 1,
+                    1 + len(backoffs),
+                    delay,
+                )
+                await asyncio.sleep(delay)
+                continue
+
+            break
 
         # 2. Query CVE.org if NVD failed OR lacks affected_products OR lacks CVSS score
         if result is None or not result.get("affected_products") or result.get("cvss_score") is None:
             try:
-                resp = await client.get(CVEORG_API_URL.format(cve_id=cve_id))
+                resp = await safe_async_request(
+                    "GET",
+                    CVEORG_API_URL.format(cve_id=cve_id),
+                    client=active_client,
+                    timeout=15.0,
+                    headers=req_headers,
+                    max_redirects=5,
+                    max_bytes=5 * 1024 * 1024,
+                )
                 if resp.status_code == 200:
                     cveorg = parse_cveorg_response(cve_id, resp.json())
                     if cveorg:
@@ -392,7 +519,15 @@ async def fetch_external_cve(cve_id: str) -> dict[str, Any] | None:
         # 3. Query Red Hat Security Data API if CVSS score is STILL missing (common for Linux kernel / EL9 CVEs)
         if result is None or result.get("cvss_score") is None:
             try:
-                resp = await client.get(REDHAT_CVE_API_URL.format(cve_id=cve_id))
+                resp = await safe_async_request(
+                    "GET",
+                    REDHAT_CVE_API_URL.format(cve_id=cve_id),
+                    client=active_client,
+                    timeout=15.0,
+                    headers=req_headers,
+                    max_redirects=5,
+                    max_bytes=5 * 1024 * 1024,
+                )
                 if resp.status_code == 200:
                     rh = parse_redhat_response(cve_id, resp.json())
                     if rh:
@@ -416,6 +551,12 @@ async def fetch_external_cve(cve_id: str) -> dict[str, Any] | None:
                                 sources_used.append("Red Hat")
             except Exception as exc:
                 logger.warning("Red Hat CVE lookup failed for %s: %s", cve_id, exc)
+
+    if client is not None:
+        await _run_queries(client, headers)
+    else:
+        async with httpx.AsyncClient(timeout=15.0, follow_redirects=False, headers=headers) as owned_client:
+            await _run_queries(owned_client, None)
 
     if result and sources_used:
         result["source"] = " + ".join(sources_used)
@@ -450,7 +591,9 @@ def _get_cached_cve(cve_id: str) -> dict[str, Any] | None:
         d["affected_products"] = [
             p for p in db.parse_json_field(d.pop("affected_products_json", "[]"), []) if not is_git_cpe_entry(p)
         ]
-        d["references"] = db.parse_json_field(d.pop("references_json", "[]"), [])
+        d["references"] = [
+            u for u in (sanitize_http_url(item) for item in db.parse_json_field(d.pop("references_json", "[]"), [])) if u
+        ]
         return d
 
 
@@ -492,6 +635,7 @@ def _save_cve_cache(cve_data: dict[str, Any]) -> None:
                 now,
             ),
         )
+    invalidate_detected_cves_cache()
 
 
 def _is_cache_fresh(updated_at: str, ttl_hours: int = 24) -> bool:
@@ -593,7 +737,7 @@ async def lookup_and_summarize_cve(raw_cve_id: str, refresh: bool = False) -> di
                     "cwe_ids": "",
                     "description": related_articles[0].get("raw_summary") or related_articles[0].get("title") or "",
                     "affected_products": [],
-                    "references": [a["link"] for a in related_articles if a.get("link")][:5],
+                    "references": [u for u in (sanitize_http_url(a.get("link")) for a in related_articles) if u][:5],
                     "source": "로컬 국내 공지",
                     "published_at": related_articles[0].get("published_at") or "",
                 }
@@ -609,6 +753,37 @@ async def lookup_and_summarize_cve(raw_cve_id: str, refresh: bool = False) -> di
 
     # Always compute live asset impact & grouped update guidance against current rpm -qa profiles
     affected_assets = match_cve_against_assets(cve_data, related_articles=related_articles)
+
+    triage_rows: dict[str, dict[str, Any]] = {}
+    with db.connection() as conn:
+        rows = conn.execute(
+            "SELECT asset_tag, status, note, updated_by, updated_at FROM cve_asset_triage WHERE cve_id = ?",
+            (cve_id,),
+        ).fetchall()
+        for r in rows:
+            st = r["status"] if r["status"] in TRIAGE_VALID_STATUSES else "open"
+            triage_rows[r["asset_tag"]] = {
+                "status": st,
+                "note": r["note"] or "",
+                "updated_by": r["updated_by"] or "",
+                "updated_at": r["updated_at"] or "",
+            }
+
+    triage_by_tag: dict[str, dict[str, Any]] = {}
+    unresolved_count = 0
+    resolved_count = 0
+    for asset_item in affected_assets:
+        tag = asset_item.get("tag", "")
+        tinfo = dict(triage_rows.get(tag) or {"status": "open", "note": "", "updated_by": "", "updated_at": ""})
+        asset_item["triage"] = tinfo
+        asset_item["triage_status"] = tinfo["status"]
+        if tag:
+            triage_by_tag[tag] = tinfo
+            if tinfo["status"] in TRIAGE_RESOLVED_STATUSES:
+                resolved_count += 1
+            else:
+                unresolved_count += 1
+
     asset_impact_groups = build_asset_impact_groups(affected_assets)
     asset_impact_report = format_asset_impact_report(affected_assets)
 
@@ -618,6 +793,9 @@ async def lookup_and_summarize_cve(raw_cve_id: str, refresh: bool = False) -> di
         "affected_assets": affected_assets,
         "asset_impact_groups": asset_impact_groups,
         "asset_impact_report": asset_impact_report,
+        "triage_by_tag": triage_by_tag,
+        "unresolved_count": unresolved_count,
+        "resolved_count": resolved_count,
         "from_cache": used_cache,
         "nvd_url": f"https://nvd.nist.gov/vuln/detail/{cve_id}",
     }
@@ -637,28 +815,86 @@ def _infer_packages_from_title(title: str) -> list[str]:
     return found
 
 
+def _get_cve_list_fingerprint(conn: Any) -> tuple[Any, ...]:
+    row = conn.execute(
+        """
+        SELECT
+            (SELECT COUNT(*) FROM articles WHERE cve_ids != '') AS art_cnt,
+            (SELECT COALESCE(MAX(id), 0) FROM articles) AS art_max_id,
+            (SELECT COALESCE(SUM(is_urgent), 0) FROM articles) AS art_urgent_sum,
+            (SELECT COALESCE(MAX(fetched_at), '') FROM articles) AS art_max_fetched,
+            (SELECT COUNT(*) FROM cve_cache) AS cve_cnt,
+            (SELECT COALESCE(MAX(updated_at), '') FROM cve_cache) AS cve_max_upd,
+            (SELECT COUNT(*) FROM asset_profiles) AS prof_cnt,
+            (SELECT COALESCE(SUM(enabled), 0) FROM asset_profiles) AS prof_en_sum,
+            (SELECT COALESCE(MAX(updated_at), '') FROM asset_profiles) AS prof_max_upd,
+            (SELECT COUNT(*) FROM asset_packages) AS pkg_cnt,
+            (SELECT COUNT(*) FROM cve_asset_triage) AS tri_cnt,
+            (SELECT COALESCE(MAX(updated_at), '') FROM cve_asset_triage) AS tri_max_upd
+        """
+    ).fetchone()
+    return tuple(row) if row is not None else ()
+
+
+def _copy_cve_item(item: dict[str, Any]) -> dict[str, Any]:
+    return {
+        **item,
+        "source_groups": list(item.get("source_groups") or []),
+        "affected_tags": list(item.get("affected_tags") or []),
+        "affected_packages": list(item.get("affected_packages") or []),
+        "triage_by_tag": {k: dict(v) for k, v in (item.get("triage_by_tag") or {}).items()},
+        "unresolved_tags": list(item.get("unresolved_tags") or []),
+        "resolved_tags": list(item.get("resolved_tags") or []),
+    }
+
+
 def list_detected_cves(
     limit: int = 50,
     search: str = "",
     asset_tag: str = "",
     asset_impacted_only: bool = False,
-) -> list[dict[str, Any]]:
+    *,
+    severity: str = "",
+    triage: str = "",
+    hide_resolved: bool = False,
+    sort: str = "latest",
+    offset: int = 0,
+    return_total: bool = False,
+) -> list[dict[str, Any]] | tuple[list[dict[str, Any]], int]:
     """Aggregate all CVEs extracted from locally collected advisories + cached CVE lookups,
-    evaluating precision version-range asset impacts for cached CVEs."""
-    grouped: dict[str, dict[str, Any]] = {}
-    related_by_cve: dict[str, list[dict[str, Any]]] = {}
+    evaluating precision version-range asset impacts and triage statuses for cached CVEs."""
+    base_items: list[dict[str, Any]] | None = None
 
     with db.connection() as conn:
-        rows = conn.execute(
-            """
-            SELECT a.id, a.title, a.link, a.raw_summary, a.published_at, a.cve_ids, a.is_urgent,
-                   a.affected_assets_json, f.name AS feed_name, f.source_group
-            FROM articles a
-            JOIN feeds f ON f.id = a.feed_id
-            WHERE a.cve_ids != ''
-            ORDER BY a.published_at DESC
-            """
-        ).fetchall()
+        fingerprint = _get_cve_list_fingerprint(conn)
+        cache_key = (str(db.db_path), db.get_cve_cache_version(), fingerprint)
+        with _DETECTED_CVE_CACHE_LOCK:
+            if _DETECTED_CVE_CACHE["key"] == cache_key and _DETECTED_CVE_CACHE["items"] is not None:
+                base_items = _DETECTED_CVE_CACHE["items"]
+
+        if base_items is None:
+            rows = conn.execute(
+                """
+                SELECT a.id, a.title, a.link, a.raw_summary, a.published_at, a.cve_ids, a.is_urgent,
+                       a.affected_assets_json, f.name AS feed_name, f.source_group
+                FROM articles a
+                JOIN feeds f ON f.id = a.feed_id
+                WHERE a.cve_ids != ''
+                ORDER BY a.published_at DESC
+                """
+            ).fetchall()
+            cache_rows = conn.execute("SELECT * FROM cve_cache").fetchall()
+            triage_db_rows = conn.execute(
+                "SELECT cve_id, asset_tag, status, note, updated_by, updated_at FROM cve_asset_triage"
+            ).fetchall()
+        else:
+            rows = []
+            cache_rows = []
+            triage_db_rows = []
+
+    if base_items is None:
+        grouped: dict[str, dict[str, Any]] = {}
+        related_by_cve: dict[str, list[dict[str, Any]]] = {}
 
         for row in rows:
             cves = [c.strip().upper() for c in (row["cve_ids"] or "").split(",") if c.strip()]
@@ -702,102 +938,259 @@ def list_detected_cves(
                 if row["is_urgent"]:
                     item["is_urgent"] = True
 
-        cache_rows = conn.execute("SELECT * FROM cve_cache").fetchall()
+        profiles = _load_enabled_profiles()
+        for cr in cache_rows:
+            cid = cr["cve_id"]
+            cached_dict = dict(cr)
+            cached_dict["affected_products"] = [
+                p for p in db.parse_json_field(cached_dict.get("affected_products_json"), []) if not is_git_cpe_entry(p)
+            ]
 
-    profiles = _load_enabled_profiles()
-    for cr in cache_rows:
-        cid = cr["cve_id"]
-        cached_dict = dict(cr)
-        cached_dict["affected_products"] = [
-            p for p in db.parse_json_field(cached_dict.get("affected_products_json"), []) if not is_git_cpe_entry(p)
-        ]
+            # Precision live match against current rpm -qa profiles
+            live_impacts = match_cve_against_assets(
+                cached_dict,
+                related_articles=related_by_cve.get(cid, []),
+                profiles=profiles,
+            )
+            live_tags = [a["tag"] for a in live_impacts if a.get("tag")]
 
-        # Precision live match against current rpm -qa profiles
-        live_impacts = match_cve_against_assets(
-            cached_dict,
-            related_articles=related_by_cve.get(cid, []),
-            profiles=profiles,
-        )
-        live_tags = [a["tag"] for a in live_impacts if a.get("tag")]
+            # Build concise affected package list from matched assets + NVD/CVE.org CPEs
+            pkg_names: list[str] = []
+            for a in live_impacts:
+                for m in a.get("matches") or []:
+                    p = m.get("product") or m.get("package_name") or ""
+                    if p and p not in pkg_names:
+                        pkg_names.append(p)
+            for cpe in cached_dict["affected_products"]:
+                raw_p = (cpe.get("product") or "").strip().lower()
+                raw_v = (cpe.get("vendor") or "").strip().lower()
+                if not raw_p:
+                    continue
+                if raw_p == "linux_kernel" or (raw_p == "linux" and raw_v in {"linux", "linux_kernel", ""}):
+                    norm_p = "kernel"
+                elif raw_p == "http_server" and raw_v == "apache":
+                    norm_p = "httpd"
+                else:
+                    norm_p = normalize_product_name(raw_p.replace("_", "-"))
+                if norm_p and norm_p not in pkg_names:
+                    pkg_names.append(norm_p)
+            if not pkg_names:
+                pkg_names = _infer_packages_from_title(cr["description"] or "")
 
-        # Build concise affected package list from matched assets + NVD/CVE.org CPEs
-        pkg_names: list[str] = []
-        for a in live_impacts:
-            for m in a.get("matches") or []:
-                p = m.get("product") or m.get("package_name") or ""
-                if p and p not in pkg_names:
-                    pkg_names.append(p)
-        for cpe in cached_dict["affected_products"]:
-            raw_p = (cpe.get("product") or "").strip().lower()
-            raw_v = (cpe.get("vendor") or "").strip().lower()
-            if not raw_p:
-                continue
-            if raw_p == "linux_kernel" or (raw_p == "linux" and raw_v in {"linux", "linux_kernel", ""}):
-                norm_p = "kernel"
-            elif raw_p == "http_server" and raw_v == "apache":
-                norm_p = "httpd"
+            if cid not in grouped:
+                grouped[cid] = {
+                    "cve_id": cid,
+                    "article_count": 0,
+                    "latest_published_at": cr["published_at"] or cr["updated_at"],
+                    "latest_title": (cr["description"] or "직접 조회된 CVE")[:90],
+                    "source_groups": [cr["source"] or "NVD/CVE"],
+                    "affected_tags": live_tags,
+                    "affected_packages": pkg_names[:6],
+                    "is_urgent": (cr["cvss_severity"] in {"CRITICAL", "HIGH"}),
+                    "cvss_score": cr["cvss_score"],
+                    "cvss_severity": cr["cvss_severity"] or "UNKNOWN",
+                    "has_summary": bool(cr["ai_summary"]),
+                }
             else:
-                norm_p = normalize_product_name(raw_p.replace("_", "-"))
-            if norm_p and norm_p not in pkg_names:
-                pkg_names.append(norm_p)
-        if not pkg_names:
-            pkg_names = _infer_packages_from_title(cr["description"] or "")
+                grouped[cid]["cvss_score"] = cr["cvss_score"]
+                grouped[cid]["cvss_severity"] = cr["cvss_severity"] or "UNKNOWN"
+                grouped[cid]["has_summary"] = bool(cr["ai_summary"])
+                grouped[cid]["affected_tags"] = live_tags
+                if pkg_names:
+                    grouped[cid]["affected_packages"] = pkg_names[:6]
 
-        if cid not in grouped:
-            grouped[cid] = {
-                "cve_id": cid,
-                "article_count": 0,
-                "latest_published_at": cr["published_at"] or cr["updated_at"],
-                "latest_title": (cr["description"] or "직접 조회된 CVE")[:90],
-                "source_groups": [cr["source"] or "NVD/CVE"],
-                "affected_tags": live_tags,
-                "affected_packages": pkg_names[:6],
-                "is_urgent": (cr["cvss_severity"] in {"CRITICAL", "HIGH"}),
-                "cvss_score": cr["cvss_score"],
-                "cvss_severity": cr["cvss_severity"] or "UNKNOWN",
-                "has_summary": bool(cr["ai_summary"]),
+        triage_map: dict[tuple[str, str], dict[str, Any]] = {}
+        for tr in triage_db_rows:
+            st = tr["status"] if tr["status"] in TRIAGE_VALID_STATUSES else "open"
+            triage_map[((tr["cve_id"] or "").upper(), tr["asset_tag"])] = {
+                "status": st,
+                "note": tr["note"] or "",
+                "updated_by": tr["updated_by"] or "",
+                "updated_at": tr["updated_at"] or "",
             }
-        else:
-            grouped[cid]["cvss_score"] = cr["cvss_score"]
-            grouped[cid]["cvss_severity"] = cr["cvss_severity"] or "UNKNOWN"
-            grouped[cid]["has_summary"] = bool(cr["ai_summary"])
-            grouped[cid]["affected_tags"] = live_tags
-            if pkg_names:
-                grouped[cid]["affected_packages"] = pkg_names[:6]
 
-    items = list(grouped.values())
+        for cid, item in grouped.items():
+            triage_by_tag: dict[str, dict[str, Any]] = {}
+            unresolved_tags: list[str] = []
+            resolved_tags: list[str] = []
+            has_in_progress = False
+
+            for tag in item["affected_tags"]:
+                tinfo = triage_map.get((cid.upper(), tag))
+                entry = (
+                    dict(tinfo)
+                    if tinfo
+                    else {"status": "open", "note": "", "updated_by": "", "updated_at": ""}
+                )
+                triage_by_tag[tag] = entry
+                st = entry["status"]
+                if st in TRIAGE_RESOLVED_STATUSES:
+                    resolved_tags.append(tag)
+                else:
+                    unresolved_tags.append(tag)
+                    if st == "in_progress":
+                        has_in_progress = True
+
+            if item["affected_tags"]:
+                if not unresolved_tags:
+                    triage_status = "resolved"
+                elif resolved_tags:
+                    triage_status = "partial"
+                elif has_in_progress:
+                    triage_status = "in_progress"
+                else:
+                    triage_status = "open"
+            else:
+                triage_status = "none"
+
+            item["triage_by_tag"] = triage_by_tag
+            item["unresolved_tags"] = unresolved_tags
+            item["resolved_tags"] = resolved_tags
+            item["unresolved_count"] = len(unresolved_tags)
+            item["resolved_count"] = len(resolved_tags)
+            item["triage_status"] = triage_status
+
+        base_items = list(grouped.values())
+        with _DETECTED_CVE_CACHE_LOCK:
+            _DETECTED_CVE_CACHE["key"] = cache_key
+            _DETECTED_CVE_CACHE["items"] = base_items
+
+    items = base_items
     if asset_impacted_only:
         items = [it for it in items if it["affected_tags"]]
     if asset_tag.strip():
-        target_lower = asset_tag.strip().lower()
-        items = [it for it in items if any(t.lower() == target_lower for t in it["affected_tags"])]
+        raw_tag = asset_tag.strip()
+        if "*" in raw_tag or "?" in raw_tag or (len(raw_tag) >= 2 and raw_tag.startswith("/") and raw_tag.endswith("/")):
+            tag_matcher = build_search_query_matcher(raw_tag)
+            items = [it for it in items if tag_matcher(it["affected_tags"], ())]
+        else:
+            target_lower = raw_tag.lower()
+            items = [it for it in items if any(t.lower() == target_lower for t in it["affected_tags"])]
+    if severity.strip():
+        sev_upper = severity.strip().upper()
+        items = [it for it in items if (it.get("cvss_severity") or "UNKNOWN").upper() == sev_upper]
+    if triage.strip():
+        tri = triage.strip().lower()
+        if tri == "unresolved":
+            items = [it for it in items if it["unresolved_count"] > 0]
+        elif tri == "resolved":
+            items = [it for it in items if len(it["affected_tags"]) > 0 and it["unresolved_count"] == 0]
+        elif tri in TRIAGE_VALID_STATUSES:
+            items = [
+                it
+                for it in items
+                if any(v.get("status") == tri for v in it["triage_by_tag"].values())
+            ]
+    if hide_resolved:
+        items = [it for it in items if not (len(it["affected_tags"]) > 0 and it["unresolved_count"] == 0)]
     if search.strip():
-        q = search.strip().lower()
+        search_matcher = build_search_query_matcher(search)
         items = [
             it
             for it in items
-            if q in it["cve_id"].lower()
-            or q in (it["latest_title"] or "").lower()
-            or any(q in t.lower() for t in it["affected_tags"])
-            or any(q in p.lower() for p in it["affected_packages"])
+            if search_matcher(
+                (it["cve_id"], *it["affected_tags"], *it["affected_packages"]),
+                (it.get("latest_title") or "",),
+            )
         ]
 
+    items = list(items)
     items.sort(key=lambda x: (x["article_count"] > 0, x["latest_published_at"] or ""), reverse=True)
-    return items[:limit]
+    if sort == "cvss_desc":
+        items.sort(
+            key=lambda x: (
+                x["cvss_score"] is not None,
+                x["cvss_score"] if x["cvss_score"] is not None else -1.0,
+                x["latest_published_at"] or "",
+            ),
+            reverse=True,
+        )
+    elif sort == "cvss_asc":
+        items.sort(
+            key=lambda x: (
+                x["cvss_score"] is None,
+                x["cvss_score"] if x["cvss_score"] is not None else 0.0,
+            )
+        )
+    elif sort == "unresolved_desc":
+        items.sort(
+            key=lambda x: (
+                x["unresolved_count"],
+                x["cvss_score"] if x["cvss_score"] is not None else -1.0,
+                x["latest_published_at"] or "",
+            ),
+            reverse=True,
+        )
+
+    total = len(items)
+    safe_offset = max(0, int(offset or 0))
+    safe_limit = max(0, int(limit or 0))
+    sliced = [_copy_cve_item(it) for it in items[safe_offset : safe_offset + safe_limit]]
+    if return_total:
+        return sliced, total
+    return sliced
+
+
+def count_impacted_cves_with_triage() -> dict[str, Any]:
+    """Return impacted CVE and triage-pair statistics broken down by tag and overall resolution status."""
+    all_cves = list_detected_cves(limit=10000)
+    total_detected_cves = len(all_cves)
+    critical_cves = 0
+    high_cves = 0
+    total_by_tag: dict[str, int] = {}
+    unresolved_by_tag: dict[str, int] = {}
+    resolved_by_tag: dict[str, int] = {}
+    total_impacted_cves = 0
+    unresolved_impacted_cves = 0
+    resolved_impacted_cves = 0
+    unresolved_triage_pairs = 0
+    resolved_triage_pairs = 0
+
+    for item in all_cves:
+        sev = (item.get("cvss_severity") or "").upper()
+        if sev == "CRITICAL":
+            critical_cves += 1
+        elif sev == "HIGH":
+            high_cves += 1
+        tags = item.get("affected_tags") or []
+        if not tags:
+            continue
+        total_impacted_cves += 1
+        unres_tags = item.get("unresolved_tags") or []
+        res_tags = item.get("resolved_tags") or []
+        if unres_tags:
+            unresolved_impacted_cves += 1
+        else:
+            resolved_impacted_cves += 1
+        unresolved_triage_pairs += len(unres_tags)
+        resolved_triage_pairs += len(res_tags)
+
+        for t in tags:
+            total_by_tag[t] = total_by_tag.get(t, 0) + 1
+        for t in unres_tags:
+            unresolved_by_tag[t] = unresolved_by_tag.get(t, 0) + 1
+        for t in res_tags:
+            resolved_by_tag[t] = resolved_by_tag.get(t, 0) + 1
+
+    return {
+        "total_detected_cves": total_detected_cves,
+        "critical_cves": critical_cves,
+        "high_cves": high_cves,
+        "total_by_tag": total_by_tag,
+        "unresolved_by_tag": unresolved_by_tag,
+        "resolved_by_tag": resolved_by_tag,
+        "total_impacted_cves": total_impacted_cves,
+        "unresolved_impacted_cves": unresolved_impacted_cves,
+        "resolved_impacted_cves": resolved_impacted_cves,
+        "unresolved_triage_pairs": unresolved_triage_pairs,
+        "resolved_triage_pairs": resolved_triage_pairs,
+    }
 
 
 def count_impacted_cves_by_tag() -> tuple[dict[str, int], int]:
     """Return ({tag: impacted_cve_count}, total_unique_impacted_cves)."""
-    all_cves = list_detected_cves(limit=1000)
-    counts: dict[str, int] = {}
-    total_impacted = 0
-    for item in all_cves:
-        tags = item.get("affected_tags") or []
-        if tags:
-            total_impacted += 1
-            for t in tags:
-                counts[t] = counts.get(t, 0) + 1
-    return counts, total_impacted
+    stats = count_impacted_cves_with_triage()
+    return stats["total_by_tag"], stats["total_impacted_cves"]
 
 
 async def lookup_cve_metadata_only(raw_cve_id: str, refresh: bool = False) -> dict[str, Any]:
@@ -941,8 +1334,8 @@ class CveBatchManager:
             return self.get_status()
 
         if delay_seconds is None:
-            has_nvd_key = bool(db.get_setting("nvd_api_key", "").strip())
-            delay_seconds = 0.25 if has_nvd_key else 1.0
+            has_nvd_key = bool(decrypt_secret_safe(db.get_setting("nvd_api_key", "")).strip())
+            delay_seconds = NVD_MIN_INTERVAL_WITH_KEY if has_nvd_key else NVD_MIN_INTERVAL_NO_KEY
 
         self._task = asyncio.create_task(self._run(mode, targets, force, delay_seconds))
         return self.get_status()

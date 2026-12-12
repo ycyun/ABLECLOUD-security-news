@@ -22,79 +22,89 @@ SAMPLE_RSS_XML = b"""<?xml version="1.0" encoding="UTF-8"?>
 """
 
 
-def test_auth_logs_record_setup_login_password_logout(client, isolated_db):
+def test_auth_logs_record_setup_login_password_logout(isolated_db):
+    from fastapi.testclient import TestClient
+    from app.main import app
+
     isolated_db.set_setting("auth_enabled", "true")
+    isolated_db.set_setting("trusted_proxy_cidrs", "127.0.0.1/32, ::1/128, 10.0.0.1/32")
     headers = {"X-Forwarded-For": "203.0.113.42, 10.0.0.1", "User-Agent": "VulnWatchTestBrowser/1.0"}
 
-    # 1. Setup admin
-    res = client.post(
-        "/api/auth/setup",
-        json={"username": "secadmin", "password": "password123"},
-        headers=headers,
-    )
-    assert res.status_code == 200
+    async def trusted_proxy_app(scope, receive, send):
+        if scope["type"] == "http":
+            scope = dict(scope, client=("127.0.0.1", 50000))
+        await app(scope, receive, send)
 
-    # 2. Duplicate setup fails & logs failure
-    dup = client.post(
-        "/api/auth/setup",
-        json={"username": "attacker", "password": "password123"},
-        headers=headers,
-    )
-    assert dup.status_code == 400
+    with TestClient(trusted_proxy_app, headers={"X-Requested-With": "VulnWatch"}) as client:
+        # 1. Setup admin
+        res = client.post(
+            "/api/auth/setup",
+            json={"username": "secadmin", "password": "password123"},
+            headers=headers,
+        )
+        assert res.status_code == 200
 
-    # 3. Logout
-    lo = client.post("/api/auth/logout", headers=headers)
-    assert lo.status_code == 200
+        # 2. Duplicate setup fails & logs failure
+        dup = client.post(
+            "/api/auth/setup",
+            json={"username": "attacker", "password": "password123"},
+            headers=headers,
+        )
+        assert dup.status_code == 400
 
-    # 4. Failed login
-    bad = client.post(
-        "/api/auth/login",
-        json={"username": "secadmin", "password": "wrong-password"},
-        headers=headers,
-    )
-    assert bad.status_code == 401
+        # 3. Logout
+        lo = client.post("/api/auth/logout", headers=headers)
+        assert lo.status_code == 200
 
-    # 5. Successful login
-    ok = client.post(
-        "/api/auth/login",
-        json={"username": "secadmin", "password": "password123"},
-        headers=headers,
-    )
-    assert ok.status_code == 200
+        # 4. Failed login
+        bad = client.post(
+            "/api/auth/login",
+            json={"username": "secadmin", "password": "wrong-password"},
+            headers=headers,
+        )
+        assert bad.status_code == 401
 
-    # 6. Failed password change, then successful password change
-    pw_fail = client.post(
-        "/api/auth/change-password",
-        json={"current_password": "wrong", "new_password": "newpass456"},
-        headers=headers,
-    )
-    assert pw_fail.status_code == 400
+        # 5. Successful login
+        ok = client.post(
+            "/api/auth/login",
+            json={"username": "secadmin", "password": "password123"},
+            headers=headers,
+        )
+        assert ok.status_code == 200
 
-    pw_ok = client.post(
-        "/api/auth/change-password",
-        json={"current_password": "password123", "new_password": "newpass456"},
-        headers=headers,
-    )
-    assert pw_ok.status_code == 200
+        # 6. Failed password change, then successful password change
+        pw_fail = client.post(
+            "/api/auth/change-password",
+            json={"current_password": "wrong", "new_password": "newpass456"},
+            headers=headers,
+        )
+        assert pw_fail.status_code == 400
 
-    # Query auth logs
-    logs_res = client.get("/api/logs/auth")
-    assert logs_res.status_code == 200
-    logs = logs_res.json()
-    assert len(logs) == 7
+        pw_ok = client.post(
+            "/api/auth/change-password",
+            json={"current_password": "password123", "new_password": "newpass456"},
+            headers=headers,
+        )
+        assert pw_ok.status_code == 200
 
-    # Check IP & User-Agent captured properly
-    assert all(row["client_ip"] == "203.0.113.42" for row in logs)
-    assert all("VulnWatchTestBrowser/1.0" in row["user_agent"] for row in logs)
+        # Query auth logs
+        logs_res = client.get("/api/logs/auth")
+        assert logs_res.status_code == 200
+        logs = logs_res.json()
+        assert len(logs) == 7
 
-    # Filter failed auth logs only
-    failed_logs = client.get("/api/logs/auth?status=failed").json()
-    assert len(failed_logs) == 3
-    assert {r["event_type"] for r in failed_logs} == {"setup", "login", "change_password"}
+        # Check IP & User-Agent captured properly
+        assert all(row["client_ip"] == "203.0.113.42" for row in logs)
+        assert all("VulnWatchTestBrowser/1.0" in row["user_agent"] for row in logs)
 
-    # Filter by event_type
-    login_logs = client.get("/api/logs/auth?event_type=login").json()
-    assert len(login_logs) == 2
+        # Filter failed auth logs only
+        failed_logs = client.get("/api/logs/auth?status=failed").json()
+        assert len(failed_logs) == 3
+        assert {r["event_type"] for r in failed_logs} == {"setup", "login", "change_password"}
+
+        # Filter by event_type
+        login_logs = client.get("/api/logs/auth?event_type=login").json()
+        assert len(login_logs) == 2
 
 
 def test_sync_logs_capture_success_and_error(client, monkeypatch):
@@ -194,14 +204,18 @@ def test_audit_logs_track_mutations_and_mask_secrets(client):
     assert json_export.status_code == 200
     assert isinstance(json_export.json(), list)
 
-    # Clear audit logs
+    # Clear audit logs (Phase 1 leaves a sentinel logs.clear audit entry)
     clr = client.delete("/api/logs/audit")
     assert clr.status_code == 200
-    assert client.get("/api/logs/audit").json() == []
+    remaining_audits = client.get("/api/logs/audit").json()
+    assert len(remaining_audits) == 1
+    assert remaining_audits[0]["action"] == "logs.clear"
 
 
 @pytest.mark.asyncio
-async def test_synology_exclamation_commands_and_bot_command_logs(client):
+async def test_synology_exclamation_commands_and_bot_command_logs(client, isolated_db):
+    # Legacy command syntax test runs with whitelist disabled (whitelist enforcement is tested in test_security_hardening.py)
+    isolated_db.set_setting("bot_whitelist_enabled", "false")
     # Register Synology channel with outgoing_token
     ch_res = client.post(
         "/api/channels",

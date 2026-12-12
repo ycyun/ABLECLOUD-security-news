@@ -9,9 +9,20 @@ from typing import Any
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, Response, UploadFile
 from pydantic import BaseModel
 
+from app.config import settings
 from app.database import db
-from app.security import is_masked_placeholder, mask_secret, require_auth
+from app.network_policy import normalize_cidr_setting, validate_outbound_url
+from app.security import (
+    decrypt_secret_safe,
+    encrypt_secret,
+    is_masked_placeholder,
+    mask_secret,
+    read_upload_with_limit,
+    require_auth,
+    validate_http_url,
+)
 from app.services.activity_logger import record_audit_log
+from app.services.cve_service import invalidate_detected_cves_cache
 from app.services.delivery_policy import get_platform_delivery_defaults, save_platform_delivery_defaults
 from app.services.summarizer import list_ollama_models
 
@@ -30,16 +41,24 @@ class SettingsUpdate(BaseModel):
     ollama_auto_mode: str | None = None
     ollama_prompt: str | None = None
     nvd_api_key: str | None = None
+    outbound_blocked_cidrs: str | None = None
+    outbound_allowed_cidrs: str | None = None
+    inbound_blocked_cidrs: str | None = None
+    trusted_proxy_cidrs: str | None = None
+    bot_whitelist_enabled: bool | None = None
     skip_initial_sync_notifications: bool | None = None
     auto_cve_enrich: bool | None = None
     auto_cve_max_per_article: int | None = None
+    public_base_url: str | None = None
+    log_retention_days_ops: int | None = None
+    log_retention_days_security: int | None = None
     channel_delivery_defaults: dict[str, dict[str, Any]] | None = None
 
 
 @router.get("")
 def get_settings() -> dict[str, Any]:
     raw = db.get_all_settings()
-    nvd_key = raw.get("nvd_api_key", "")
+    nvd_key_plain = decrypt_secret_safe(raw.get("nvd_api_key", ""))
     return {
         "poll_interval_minutes": int(raw.get("poll_interval_minutes", "15")),
         "urgent_keywords": raw.get("urgent_keywords", ""),
@@ -49,11 +68,19 @@ def get_settings() -> dict[str, Any]:
         "ollama_model": raw.get("ollama_model", "llama3.2"),
         "ollama_auto_mode": raw.get("ollama_auto_mode", "urgent"),
         "ollama_prompt": raw.get("ollama_prompt", ""),
-        "nvd_api_key": mask_secret(nvd_key) if nvd_key else "",
-        "nvd_api_key_set": bool(nvd_key),
+        "nvd_api_key": mask_secret(nvd_key_plain) if nvd_key_plain else "",
+        "nvd_api_key_set": bool(nvd_key_plain),
+        "outbound_blocked_cidrs": raw.get("outbound_blocked_cidrs", settings.outbound_blocked_cidrs),
+        "outbound_allowed_cidrs": raw.get("outbound_allowed_cidrs", settings.outbound_allowed_cidrs),
+        "inbound_blocked_cidrs": raw.get("inbound_blocked_cidrs", settings.inbound_blocked_cidrs),
+        "trusted_proxy_cidrs": raw.get("trusted_proxy_cidrs", settings.trusted_proxy_cidrs),
+        "bot_whitelist_enabled": raw.get("bot_whitelist_enabled", "true").lower() == "true",
         "skip_initial_sync_notifications": raw.get("skip_initial_sync_notifications", "true").lower() == "true",
         "auto_cve_enrich": raw.get("auto_cve_enrich", "true").lower() == "true",
         "auto_cve_max_per_article": int(raw.get("auto_cve_max_per_article", "5")),
+        "public_base_url": raw.get("public_base_url", settings.public_base_url),
+        "log_retention_days_ops": int(raw.get("log_retention_days_ops", "90") or "90"),
+        "log_retention_days_security": int(raw.get("log_retention_days_security", "365") or "365"),
         "channel_delivery_defaults": get_platform_delivery_defaults(),
     }
 
@@ -64,7 +91,22 @@ def update_settings(
     request: Request,
     user_ctx: dict[str, Any] = Depends(require_auth),
 ) -> dict[str, Any]:
+    current_raw = db.get_all_settings()
     updates: dict[str, str] = {}
+
+    for cidr_field in (
+        "outbound_blocked_cidrs",
+        "outbound_allowed_cidrs",
+        "inbound_blocked_cidrs",
+        "trusted_proxy_cidrs",
+    ):
+        raw_val = getattr(body, cidr_field)
+        if raw_val is not None:
+            try:
+                updates[cidr_field] = normalize_cidr_setting(raw_val)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     if body.poll_interval_minutes is not None:
         interval = max(1, min(1440, int(body.poll_interval_minutes)))
         updates["poll_interval_minutes"] = str(interval)
@@ -72,10 +114,46 @@ def update_settings(
         updates["urgent_keywords"] = body.urgent_keywords.strip()
     if body.auth_enabled is not None:
         updates["auth_enabled"] = "true" if body.auth_enabled else "false"
+    if body.bot_whitelist_enabled is not None:
+        updates["bot_whitelist_enabled"] = "true" if body.bot_whitelist_enabled else "false"
     if body.ollama_enabled is not None:
         updates["ollama_enabled"] = "true" if body.ollama_enabled else "false"
+
+    effective_outbound_blocked = updates.get(
+        "outbound_blocked_cidrs",
+        current_raw.get("outbound_blocked_cidrs", settings.outbound_blocked_cidrs),
+    )
+    effective_outbound_allowed = updates.get(
+        "outbound_allowed_cidrs",
+        current_raw.get("outbound_allowed_cidrs", settings.outbound_allowed_cidrs),
+    )
+    effective_ollama_enabled = (
+        body.ollama_enabled
+        if body.ollama_enabled is not None
+        else (current_raw.get("ollama_enabled", "false").lower() == "true")
+    )
+    stored_ollama_url = (current_raw.get("ollama_base_url", "http://localhost:11434") or "").strip().rstrip("/")
     if body.ollama_base_url is not None:
-        updates["ollama_base_url"] = body.ollama_base_url.strip().rstrip("/")
+        cleaned_ollama = body.ollama_base_url.strip().rstrip("/")
+        try:
+            validate_http_url(cleaned_ollama)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        effective_ollama_url = cleaned_ollama
+        updates["ollama_base_url"] = cleaned_ollama
+    else:
+        effective_ollama_url = stored_ollama_url
+
+    if effective_ollama_enabled or (body.ollama_base_url is not None and effective_ollama_url != stored_ollama_url):
+        try:
+            validate_outbound_url(
+                effective_ollama_url,
+                blocked_cidrs=effective_outbound_blocked,
+                allowed_cidrs=effective_outbound_allowed,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     if body.ollama_model is not None:
         updates["ollama_model"] = body.ollama_model.strip()
     if body.ollama_auto_mode is not None and body.ollama_auto_mode in {"off", "urgent", "all"}:
@@ -88,8 +166,28 @@ def update_settings(
         updates["auto_cve_enrich"] = "true" if body.auto_cve_enrich else "false"
     if body.auto_cve_max_per_article is not None:
         updates["auto_cve_max_per_article"] = str(max(1, min(20, int(body.auto_cve_max_per_article))))
+    if body.public_base_url is not None:
+        cleaned_base = body.public_base_url.strip().rstrip("/")
+        if cleaned_base:
+            try:
+                updates["public_base_url"] = validate_http_url(cleaned_base).rstrip("/")
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        else:
+            updates["public_base_url"] = ""
+    for retention_key in ("log_retention_days_ops", "log_retention_days_security"):
+        retention_val = getattr(body, retention_key)
+        if retention_val is not None:
+            days = int(retention_val)
+            if days < 0:
+                raise HTTPException(status_code=400, detail="로그 보존 기간은 0(영구 보존) 또는 7~3650일이어야 합니다.")
+            if days == 0:
+                updates[retention_key] = "0"
+            else:
+                updates[retention_key] = str(max(7, min(3650, days)))
     if body.nvd_api_key is not None and not is_masked_placeholder(body.nvd_api_key):
-        updates["nvd_api_key"] = body.nvd_api_key.strip()
+        cleaned_key = body.nvd_api_key.strip()
+        updates["nvd_api_key"] = encrypt_secret(cleaned_key) if cleaned_key else ""
 
     changed_delivery_defaults = False
     if body.channel_delivery_defaults is not None:
@@ -179,8 +277,8 @@ async def import_database(
     user_ctx: dict[str, Any] = Depends(require_auth),
 ) -> dict[str, Any]:
     """Validate and atomically restore an uploaded SQLite .db backup into the live database."""
-    raw = await file.read()
-    if not raw or len(raw) < 100 or len(raw) > 200 * 1024 * 1024:
+    raw = await read_upload_with_limit(file, 200 * 1024 * 1024)
+    if not raw or len(raw) < 100:
         raise HTTPException(status_code=400, detail="유효한 SQLite DB 파일을 업로드해 주세요 (최대 200MB).")
     if not raw.startswith(b"SQLite format 3\x00"):
         raise HTTPException(status_code=400, detail="올바른 SQLite 3 데이터베이스 파일이 아닙니다.")
@@ -233,6 +331,8 @@ async def import_database(
 
         # Ensure any newer tables/settings exist after restoring an older backup
         db.init_db()
+        db.bump_all_users_token_version()
+        invalidate_detected_cves_cache()
 
         # Reload scheduler interval and messenger workers cleanly
         from app.main import reschedule_poll_job

@@ -9,7 +9,20 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from app.config import settings
-from app.security import hash_password
+from app.security import SECRET_PREFIX, encrypt_secret, hash_password, sanitize_http_url
+
+TRIAGE_VALID_STATUSES: tuple[str, ...] = (
+    "open",
+    "in_progress",
+    "patched",
+    "backported",
+    "accepted_risk",
+    "false_positive",
+)
+TRIAGE_UNRESOLVED_STATUSES: frozenset[str] = frozenset({"open", "in_progress"})
+TRIAGE_RESOLVED_STATUSES: frozenset[str] = frozenset(
+    {"patched", "backported", "accepted_risk", "false_positive"}
+)
 
 DEFAULT_FEEDS: list[dict[str, Any]] = [
     {
@@ -88,15 +101,27 @@ class Database:
     def __init__(self, db_path: Path | None = None) -> None:
         self._db_path = db_path or settings.db_path
         self._lock = threading.RLock()
+        self._cve_cache_version: int = 0
+        self._cache_lock = threading.Lock()
 
     @property
     def db_path(self) -> Path:
         return self._db_path
 
+    def get_cve_cache_version(self) -> int:
+        with self._cache_lock:
+            return self._cve_cache_version
+
+    def bump_cve_cache_version(self) -> int:
+        with self._cache_lock:
+            self._cve_cache_version += 1
+            return self._cve_cache_version
+
     def configure(self, db_path: Path) -> None:
         self._db_path = Path(db_path).resolve()
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self.init_db()
+        self.bump_cve_cache_version()
 
     @contextmanager
     def connection(self) -> Iterator[sqlite3.Connection]:
@@ -104,7 +129,6 @@ class Database:
         with self._lock:
             conn = sqlite3.connect(str(self._db_path), timeout=30, check_same_thread=False)
             conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA foreign_keys=ON")
             try:
                 yield conn
@@ -117,6 +141,7 @@ class Database:
 
     def init_db(self) -> None:
         with self.connection() as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS feeds (
@@ -306,10 +331,53 @@ class Database:
                     username TEXT NOT NULL UNIQUE,
                     password_hash TEXT NOT NULL,
                     salt TEXT NOT NULL,
+                    token_version INTEGER NOT NULL DEFAULT 1,
                     created_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS bot_users (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    platform TEXT NOT NULL,
+                    user_id TEXT NOT NULL,
+                    username TEXT NOT NULL DEFAULT '',
+                    display_name TEXT NOT NULL DEFAULT '',
+                    last_channel_ref TEXT NOT NULL DEFAULT '',
+                    last_command TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    note TEXT NOT NULL DEFAULT '',
+                    attempt_count INTEGER NOT NULL DEFAULT 1,
+                    requested_at TEXT NOT NULL,
+                    last_seen_at TEXT NOT NULL,
+                    decided_at TEXT NOT NULL DEFAULT '',
+                    decided_by TEXT NOT NULL DEFAULT '',
+                    UNIQUE(platform, user_id)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_bot_users_status ON bot_users(status);
+                CREATE INDEX IF NOT EXISTS idx_bot_users_platform ON bot_users(platform);
+
+                CREATE TABLE IF NOT EXISTS cve_asset_triage (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    cve_id TEXT NOT NULL,
+                    asset_tag TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'open',
+                    note TEXT NOT NULL DEFAULT '',
+                    updated_by TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL,
+                    UNIQUE(cve_id, asset_tag)
+                );
+                CREATE INDEX IF NOT EXISTS idx_triage_cve ON cve_asset_triage(cve_id);
+                CREATE INDEX IF NOT EXISTS idx_triage_tag ON cve_asset_triage(asset_tag);
+                CREATE INDEX IF NOT EXISTS idx_triage_status ON cve_asset_triage(status);
                 """
             )
+
+            user_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(users)").fetchall()
+            }
+            if "token_version" not in user_cols:
+                conn.execute("ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 1")
 
             now = utc_now_iso()
             # Seed default RSS feeds only if feeds table is empty
@@ -334,10 +402,18 @@ class Database:
                 "ollama_model": settings.ollama_model,
                 "ollama_auto_mode": "urgent",  # off | urgent | all
                 "ollama_prompt": DEFAULT_OLLAMA_PROMPT,
-                "nvd_api_key": settings.nvd_api_key,
+                "nvd_api_key": encrypt_secret(settings.nvd_api_key) if settings.nvd_api_key else "",
+                "outbound_blocked_cidrs": settings.outbound_blocked_cidrs,
+                "outbound_allowed_cidrs": settings.outbound_allowed_cidrs,
+                "inbound_blocked_cidrs": settings.inbound_blocked_cidrs,
+                "trusted_proxy_cidrs": settings.trusted_proxy_cidrs,
+                "bot_whitelist_enabled": "true",
                 "skip_initial_sync_notifications": "true",
                 "auto_cve_enrich": "true",
                 "auto_cve_max_per_article": "5",
+                "public_base_url": settings.public_base_url,
+                "log_retention_days_ops": "90",
+                "log_retention_days_security": "365",
                 "channel_delivery_defaults": json.dumps(
                     {
                         "synology": {"send_interval_sec": 2.5, "retry_delay_sec": 3.0, "max_retries": 3},
@@ -353,15 +429,46 @@ class Database:
                     (k, v),
                 )
 
+            # One-time plaintext -> enc:v1: secret migration
+            nvd_row = conn.execute("SELECT value FROM app_settings WHERE key = 'nvd_api_key'").fetchone()
+            if nvd_row:
+                nvd_val = nvd_row["value"] or ""
+                if nvd_val and not nvd_val.startswith(SECRET_PREFIX):
+                    conn.execute(
+                        "UPDATE app_settings SET value = ? WHERE key = 'nvd_api_key'",
+                        (encrypt_secret(nvd_val),),
+                    )
+
+            secret_cfg_keys = ("bot_token", "webhook_url", "outgoing_token")
+            for ch_row in conn.execute("SELECT id, config_json FROM channels").fetchall():
+                try:
+                    cfg = json.loads(ch_row["config_json"] or "{}")
+                except Exception:
+                    continue
+                if not isinstance(cfg, dict):
+                    continue
+                changed = False
+                for sk in secret_cfg_keys:
+                    sv = cfg.get(sk)
+                    if isinstance(sv, str) and sv and not sv.startswith(SECRET_PREFIX):
+                        cfg[sk] = encrypt_secret(sv)
+                        changed = True
+                if changed:
+                    conn.execute(
+                        "UPDATE channels SET config_json = ? WHERE id = ?",
+                        (json.dumps(cfg, ensure_ascii=False), ch_row["id"]),
+                    )
+
             # Seed admin account from env if configured and no user exists yet
             if settings.admin_username and settings.admin_password:
                 user_cnt = conn.execute("SELECT COUNT(*) AS cnt FROM users").fetchone()["cnt"]
                 if user_cnt == 0:
                     pw_hash, salt = hash_password(settings.admin_password)
                     conn.execute(
-                        "INSERT INTO users (username, password_hash, salt, created_at) VALUES (?, ?, ?, ?)",
+                        "INSERT INTO users (username, password_hash, salt, token_version, created_at) VALUES (?, ?, ?, 1, ?)",
                         (settings.admin_username, pw_hash, salt, now),
                     )
+        self.bump_cve_cache_version()
 
     # ---------- Settings helpers ----------
     def get_setting(self, key: str, default: str = "") -> str:
@@ -391,6 +498,62 @@ class Database:
                     (k, str(v)),
                 )
 
+    def get_public_base_url(self) -> str:
+        raw = self.get_setting("public_base_url", settings.public_base_url)
+        return sanitize_http_url(raw).rstrip("/")
+
+    def rename_asset_tag_references(
+        self,
+        conn: sqlite3.Connection,
+        old_tag: str,
+        new_tag: str,
+        updated_at: str,
+    ) -> dict[str, int]:
+        if not old_tag or not new_tag or old_tag == new_tag:
+            return {"channels_updated": 0, "triage_updated": 0}
+
+        channels_updated = 0
+        for ch_row in conn.execute("SELECT id, asset_tags_json FROM channels").fetchall():
+            tags = self.parse_json_field(ch_row["asset_tags_json"], [])
+            if not isinstance(tags, list) or old_tag not in tags:
+                continue
+            deduped: list[str] = []
+            seen: set[str] = set()
+            for item in tags:
+                val = new_tag if item == old_tag else str(item)
+                if val and val not in seen:
+                    seen.add(val)
+                    deduped.append(val)
+            conn.execute(
+                "UPDATE channels SET asset_tags_json = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(deduped, ensure_ascii=False), updated_at, ch_row["id"]),
+            )
+            channels_updated += 1
+
+        triage_updated = 0
+        triage_rows = conn.execute(
+            "SELECT id, cve_id FROM cve_asset_triage WHERE asset_tag = ?",
+            (old_tag,),
+        ).fetchall()
+        for row in triage_rows:
+            existing = conn.execute(
+                "SELECT id FROM cve_asset_triage WHERE cve_id = ? AND asset_tag = ?",
+                (row["cve_id"], new_tag),
+            ).fetchone()
+            if existing:
+                conn.execute("DELETE FROM cve_asset_triage WHERE id = ?", (row["id"],))
+            else:
+                conn.execute(
+                    "UPDATE cve_asset_triage SET asset_tag = ? WHERE id = ?",
+                    (new_tag, row["id"]),
+                )
+            triage_updated += 1
+
+        if channels_updated or triage_updated:
+            self.bump_cve_cache_version()
+
+        return {"channels_updated": channels_updated, "triage_updated": triage_updated}
+
     # ---------- User helpers ----------
     def has_any_user(self) -> bool:
         with self.connection() as conn:
@@ -412,19 +575,37 @@ class Database:
         now = utc_now_iso()
         with self.connection() as conn:
             cur = conn.execute(
-                "INSERT INTO users (username, password_hash, salt, created_at) VALUES (?, ?, ?, ?)",
+                "INSERT INTO users (username, password_hash, salt, token_version, created_at) VALUES (?, ?, ?, 1, ?)",
                 (username.strip(), pw_hash, salt, now),
             )
-            row = conn.execute("SELECT id, username, created_at FROM users WHERE id = ?", (cur.lastrowid,)).fetchone()
+            row = conn.execute(
+                "SELECT id, username, token_version, created_at FROM users WHERE id = ?",
+                (cur.lastrowid,),
+            ).fetchone()
             return dict(row)
 
-    def update_user_password(self, user_id: int, new_password: str) -> None:
+    def update_user_password(self, user_id: int, new_password: str) -> int:
         pw_hash, salt = hash_password(new_password)
         with self.connection() as conn:
             conn.execute(
-                "UPDATE users SET password_hash = ?, salt = ? WHERE id = ?",
+                "UPDATE users SET password_hash = ?, salt = ?, token_version = token_version + 1 WHERE id = ?",
                 (pw_hash, salt, user_id),
             )
+            row = conn.execute("SELECT token_version FROM users WHERE id = ?", (user_id,)).fetchone()
+            return int(row["token_version"]) if row else 1
+
+    def bump_user_token_version(self, user_id: int) -> int:
+        with self.connection() as conn:
+            conn.execute(
+                "UPDATE users SET token_version = token_version + 1 WHERE id = ?",
+                (user_id,),
+            )
+            row = conn.execute("SELECT token_version FROM users WHERE id = ?", (user_id,)).fetchone()
+            return int(row["token_version"]) if row else 1
+
+    def bump_all_users_token_version(self) -> None:
+        with self.connection() as conn:
+            conn.execute("UPDATE users SET token_version = token_version + 1")
 
     # ---------- Generic row helpers ----------
     @staticmethod

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 import csv
 import io
 import json
 import re
+import sqlite3
 from typing import Any
 from urllib.parse import quote
 
@@ -13,9 +15,10 @@ from pydantic import BaseModel, Field
 from app.database import db, utc_now_iso
 from app.services.activity_logger import record_audit_log
 from app.services.asset_matcher import rescan_all_articles
-from app.services.cve_service import count_impacted_cves_by_tag
+from app.services.cve_service import count_impacted_cves_with_triage
+from app.services.pattern_matcher import build_search_query_matcher
 from app.services.rpm_parser import get_search_terms, parse_rpm_list
-from app.security import require_auth
+from app.security import read_upload_with_limit, require_auth, sanitize_csv_cell
 
 router = APIRouter(prefix="/api/assets", tags=["assets"], dependencies=[Depends(require_auth)])
 
@@ -43,7 +46,7 @@ class AssetProfileCreate(BaseModel):
     tag: str = Field(..., min_length=1, max_length=80)
     description: str = Field(default="", max_length=300)
     enabled: bool = True
-    rpm_text: str = Field(default="")
+    rpm_text: str = Field(default="", max_length=2_000_000)
 
 
 class AssetProfileUpdate(BaseModel):
@@ -53,12 +56,12 @@ class AssetProfileUpdate(BaseModel):
 
 
 class RpmImportRequest(BaseModel):
-    rpm_text: str = Field(..., min_length=1)
+    rpm_text: str = Field(..., min_length=1, max_length=2_000_000)
     replace_existing: bool = True
 
 
 class RpmPreviewRequest(BaseModel):
-    rpm_text: str = Field(default="")
+    rpm_text: str = Field(default="", max_length=2_000_000)
 
 
 def _replace_profile_packages(profile_id: int, rpm_text: str, replace_existing: bool = True) -> int:
@@ -94,19 +97,30 @@ def _replace_profile_packages(profile_id: int, rpm_text: str, replace_existing: 
 
 @router.get("")
 def list_asset_profiles() -> list[dict[str, Any]]:
-    cve_counts_by_tag, _ = count_impacted_cves_by_tag()
+    triage_stats = count_impacted_cves_with_triage()
+    total_by_tag = triage_stats["total_by_tag"]
+    unresolved_by_tag = triage_stats["unresolved_by_tag"]
+    resolved_by_tag = triage_stats["resolved_by_tag"]
     with db.connection() as conn:
         rows = conn.execute("SELECT * FROM asset_profiles ORDER BY tag ASC").fetchall()
+        cnt_rows = conn.execute(
+            """
+            SELECT json_extract(je.value, '$.tag') AS tag, COUNT(DISTINCT a.id) AS c
+            FROM articles a,
+                 json_each(CASE WHEN json_valid(a.affected_assets_json) THEN a.affected_assets_json ELSE '[]' END) AS je
+            GROUP BY tag
+            """
+        ).fetchall()
+        article_counts = {r["tag"]: r["c"] for r in cnt_rows if r["tag"]}
         results: list[dict[str, Any]] = []
         for r in rows:
             d = dict(r)
             d["enabled"] = bool(d["enabled"])
-            impacted_articles = conn.execute(
-                "SELECT COUNT(*) AS c FROM articles WHERE affected_assets_json LIKE ?",
-                (f'%"{d["tag"]}"%',),
-            ).fetchone()["c"]
-            d["impacted_article_count"] = impacted_articles
-            d["impacted_cve_count"] = cve_counts_by_tag.get(d["tag"], 0)
+            tag = d["tag"]
+            d["impacted_article_count"] = article_counts.get(tag, 0)
+            d["impacted_cve_count"] = total_by_tag.get(tag, 0)
+            d["unresolved_cve_count"] = unresolved_by_tag.get(tag, 0)
+            d["resolved_cve_count"] = resolved_by_tag.get(tag, 0)
             results.append(d)
     return results
 
@@ -186,23 +200,49 @@ def update_asset_profile(
     request: Request,
     user_ctx: dict[str, Any] = Depends(require_auth),
 ) -> dict[str, Any]:
+    if body.tag is not None and not body.tag.strip():
+        raise HTTPException(status_code=400, detail="자산 태그명은 비워둘 수 없습니다.")
+
     now = utc_now_iso()
+    rename_refs: dict[str, int] = {"channels_updated": 0, "triage_updated": 0}
     with db.connection() as conn:
         existing = conn.execute("SELECT * FROM asset_profiles WHERE id = ?", (profile_id,)).fetchone()
         if not existing:
             raise HTTPException(status_code=404, detail="자산 태그를 찾을 수 없습니다.")
-        tag = body.tag.strip() if body.tag is not None else existing["tag"]
+        old_tag = existing["tag"]
+        new_tag = body.tag.strip() if body.tag is not None else old_tag
         desc = body.description.strip() if body.description is not None else existing["description"]
         enabled = (1 if body.enabled else 0) if body.enabled is not None else existing["enabled"]
-        conn.execute(
-            "UPDATE asset_profiles SET tag = ?, description = ?, enabled = ?, updated_at = ? WHERE id = ?",
-            (tag, desc, enabled, now, profile_id),
-        )
+
+        if new_tag != old_tag:
+            dup = conn.execute(
+                "SELECT id FROM asset_profiles WHERE tag = ? AND id != ?",
+                (new_tag, profile_id),
+            ).fetchone()
+            if dup:
+                raise HTTPException(status_code=400, detail=f"이미 존재하는 자산 태그입니다: {new_tag}")
+
+        try:
+            conn.execute(
+                "UPDATE asset_profiles SET tag = ?, description = ?, enabled = ?, updated_at = ? WHERE id = ?",
+                (new_tag, desc, enabled, now, profile_id),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise HTTPException(status_code=400, detail=f"자산 태그를 수정할 수 없습니다(중복 태그 확인): {exc}") from exc
+
+        if new_tag != old_tag:
+            rename_refs = db.rename_asset_tag_references(conn, old_tag, new_tag, now)
+
         row = conn.execute("SELECT * FROM asset_profiles WHERE id = ?", (profile_id,)).fetchone()
 
     rescan_all_articles()
     d = dict(row)
     d["enabled"] = bool(d["enabled"])
+    audit_details: dict[str, Any] = {"enabled": d["enabled"], "description": d["description"]}
+    if new_tag != old_tag:
+        audit_details["renamed_from"] = old_tag
+        audit_details["channels_updated"] = rename_refs["channels_updated"]
+        audit_details["triage_updated"] = rename_refs["triage_updated"]
     record_audit_log(
         action="asset.update",
         resource_type="asset",
@@ -210,7 +250,7 @@ def update_asset_profile(
         resource_name=d["tag"],
         user_ctx=user_ctx,
         request=request,
-        details={"enabled": d["enabled"], "description": d["description"]},
+        details=audit_details,
     )
     return d
 
@@ -275,8 +315,32 @@ def list_profile_packages(
         exists = conn.execute("SELECT id FROM asset_profiles WHERE id = ?", (profile_id,)).fetchone()
         if not exists:
             raise HTTPException(status_code=404, detail="자산 태그를 찾을 수 없습니다.")
-        if search.strip():
-            like = f"%{search.strip()}%"
+        raw_search = search.strip()
+        is_pattern_search = bool(
+            raw_search
+            and (
+                "*" in raw_search
+                or "?" in raw_search
+                or (len(raw_search) >= 2 and raw_search.startswith("/") and raw_search.endswith("/"))
+            )
+        )
+        if is_pattern_search:
+            all_rows = conn.execute(
+                """
+                SELECT * FROM asset_packages
+                WHERE profile_id = ?
+                ORDER BY normalized_product ASC, package_name ASC
+                """,
+                (profile_id,),
+            ).fetchall()
+            matcher = build_search_query_matcher(raw_search)
+            rows = [
+                r
+                for r in all_rows
+                if matcher((r["package_name"], r["normalized_product"], r["raw_line"]), ())
+            ][:limit]
+        elif raw_search:
+            like = f"%{raw_search}%"
             rows = conn.execute(
                 """
                 SELECT * FROM asset_packages
@@ -355,14 +419,14 @@ def export_all_assets(format: str = Query(default="json", pattern="^(json|csv)$"
             for pkg in item["packages"]:
                 writer.writerow(
                     [
-                        item["tag"],
-                        item["description"],
-                        pkg["normalized_product"],
-                        pkg["package_name"],
-                        pkg["version"],
-                        pkg["release"],
-                        pkg["arch"],
-                        pkg["raw_line"],
+                        sanitize_csv_cell(item["tag"]),
+                        sanitize_csv_cell(item["description"]),
+                        sanitize_csv_cell(pkg["normalized_product"]),
+                        sanitize_csv_cell(pkg["package_name"]),
+                        sanitize_csv_cell(pkg["version"]),
+                        sanitize_csv_cell(pkg["release"]),
+                        sanitize_csv_cell(pkg["arch"]),
+                        sanitize_csv_cell(pkg["raw_line"]),
                     ]
                 )
         return _attachment_response(
@@ -390,8 +454,8 @@ async def import_all_assets(
     if mode not in {"merge", "replace"}:
         raise HTTPException(status_code=400, detail="mode는 'merge' 또는 'replace'여야 합니다.")
 
-    raw = await file.read()
-    if not raw or len(raw) > 50 * 1024 * 1024:
+    raw = await read_upload_with_limit(file, 50 * 1024 * 1024)
+    if not raw:
         raise HTTPException(status_code=400, detail="유효한 JSON 파일을 업로드해 주세요 (최대 50MB).")
 
     try:
@@ -481,7 +545,7 @@ async def import_all_assets(
             imported_profiles += 1
             imported_packages += len(parsed)
 
-    rescan = rescan_all_articles()
+    rescan = await asyncio.to_thread(rescan_all_articles)
     record_audit_log(
         action="asset.import_all",
         resource_type="asset",
@@ -538,13 +602,13 @@ def export_single_asset(
         for pkg in pkg_dicts:
             writer.writerow(
                 [
-                    prof["tag"],
-                    pkg["normalized_product"],
-                    pkg["package_name"],
-                    pkg["version"],
-                    pkg["release"],
-                    pkg["arch"],
-                    pkg["raw_line"],
+                    sanitize_csv_cell(prof["tag"]),
+                    sanitize_csv_cell(pkg["normalized_product"]),
+                    sanitize_csv_cell(pkg["package_name"]),
+                    sanitize_csv_cell(pkg["version"]),
+                    sanitize_csv_cell(pkg["release"]),
+                    sanitize_csv_cell(pkg["arch"]),
+                    sanitize_csv_cell(pkg["raw_line"]),
                 ]
             )
         return _attachment_response(

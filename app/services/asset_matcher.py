@@ -585,6 +585,30 @@ def _build_match_record(
     }
 
 
+def merge_asset_impacts(impact_lists: list[list[dict[str, Any]]]) -> list[dict[str, Any]]:
+    """Merge asset impacts across multiple CVEs for an article, preferring version_range matches."""
+    by_tag: dict[str, dict[str, dict[str, Any]]] = {}
+    tag_order: list[str] = []
+    for impacts in impact_lists:
+        for item in impacts:
+            tag = item.get("tag", "")
+            if not tag:
+                continue
+            if tag not in by_tag:
+                by_tag[tag] = {}
+                tag_order.append(tag)
+            for m in item.get("matches") or []:
+                prod = m.get("product") or m.get("package_name") or ""
+                if not prod:
+                    continue
+                existing = by_tag[tag].get(prod)
+                if not existing or (
+                    existing.get("match_type") != "version_range" and m.get("match_type") == "version_range"
+                ):
+                    by_tag[tag][prod] = m
+    return [{"tag": t, "matches": list(by_tag[t].values())} for t in tag_order if by_tag[t]]
+
+
 def build_asset_impact_groups(affected_assets: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Group impacted assets by (product, vulnerable version range) so similar assets like gpu1 & gpu2
     render together with concise update guidance."""
@@ -593,6 +617,27 @@ def build_asset_impact_groups(affected_assets: list[dict[str, Any]]) -> list[dic
 
     for item in affected_assets or []:
         tag = item.get("tag", "")
+        triage_info = item.get("triage") if isinstance(item.get("triage"), dict) else None
+        has_triage = triage_info is not None or ("triage_status" in item)
+        triage_fields: dict[str, Any] = {}
+        if has_triage:
+            triage_fields = {
+                "triage_status": (
+                    (triage_info.get("status") if triage_info else None)
+                    or item.get("triage_status")
+                    or "open"
+                ),
+                "triage_note": (
+                    (triage_info.get("note") if triage_info else item.get("triage_note")) or ""
+                ),
+                "triage_updated_by": (
+                    (triage_info.get("updated_by") if triage_info else item.get("triage_updated_by")) or ""
+                ),
+                "triage_updated_at": (
+                    (triage_info.get("updated_at") if triage_info else item.get("triage_updated_at")) or ""
+                ),
+            }
+
         for m in item.get("matches") or []:
             prod = m.get("product") or m.get("package_name") or ""
             prod_display = m.get("product_display") or _display_product_name(prod)
@@ -620,16 +665,16 @@ def build_asset_impact_groups(affected_assets: list[dict[str, Any]]) -> list[dic
                 line = f"{tag}: {pkg_full} 사용중 ({ineq_ver})"
             else:
                 line = f"{tag}: {pkg_full} 사용중"
-            grp["entries"].append(
-                {
-                    "tag": tag,
-                    "package": pkg_full,
-                    "version": ver,
-                    "inequality": ineq_pkg,
-                    "version_inequality": ineq_ver,
-                    "line": line,
-                }
-            )
+            entry = {
+                "tag": tag,
+                "package": pkg_full,
+                "version": ver,
+                "inequality": ineq_pkg,
+                "version_inequality": ineq_ver,
+                "line": line,
+                **triage_fields,
+            }
+            grp["entries"].append(entry)
 
     result: list[dict[str, Any]] = []
     for key in order:
@@ -816,19 +861,66 @@ def format_asset_impact_summary(affected_assets: list[dict[str, Any]]) -> str:
 
 
 def rescan_all_articles() -> dict[str, int]:
-    """Re-evaluate affected_assets_json on all stored articles against current asset profiles."""
+    """Re-evaluate affected_assets_json on all stored articles against current asset profiles,
+    preserving precision cve_cache structured CPE version-range matches."""
     profiles = _load_enabled_profiles()
     total = 0
     matched_count = 0
     with db.connection() as conn:
-        rows = conn.execute("SELECT id, title, raw_summary FROM articles").fetchall()
+        rows = conn.execute("SELECT id, title, raw_summary, cve_ids FROM articles").fetchall()
+        cache_rows = conn.execute("SELECT * FROM cve_cache").fetchall()
+        cache_by_cve: dict[str, dict[str, Any]] = {}
+        for cr in cache_rows:
+            cached_dict = dict(cr)
+            cached_dict["affected_products"] = [
+                p
+                for p in db.parse_json_field(cached_dict.get("affected_products_json"), [])
+                if not is_git_cpe_entry(p)
+            ]
+            cache_by_cve[(cr["cve_id"] or "").strip().upper()] = cached_dict
+
         total = len(rows)
         for row in rows:
-            impacts = match_text_against_assets(f"{row['title']}\n{row['raw_summary']}", profiles=profiles)
+            art_dict = {
+                "id": row["id"],
+                "title": row["title"],
+                "raw_summary": row["raw_summary"],
+            }
+            cve_list = [c.strip().upper() for c in (row["cve_ids"] or "").split(",") if c.strip()]
+            cve_impact_lists: list[list[dict[str, Any]]] = []
+            any_structured_cpe = False
+
+            for cid in cve_list:
+                cached_cve = cache_by_cve.get(cid)
+                if cached_cve is None:
+                    continue
+                cve_impacts = match_cve_against_assets(
+                    cached_cve,
+                    related_articles=[art_dict],
+                    profiles=profiles,
+                )
+                any_structured_cpe = any_structured_cpe or bool(cached_cve.get("affected_products"))
+                cve_impact_lists.append(cve_impacts)
+
+            if any_structured_cpe:
+                impacts = merge_asset_impacts(cve_impact_lists)
+            elif cve_impact_lists:
+                text_impacts = match_text_against_assets(
+                    f"{row['title']}\n{row['raw_summary']}",
+                    profiles=profiles,
+                )
+                impacts = merge_asset_impacts([*cve_impact_lists, text_impacts])
+            else:
+                impacts = match_text_against_assets(
+                    f"{row['title']}\n{row['raw_summary']}",
+                    profiles=profiles,
+                )
+
             if impacts:
                 matched_count += 1
             conn.execute(
                 "UPDATE articles SET affected_assets_json = ? WHERE id = ?",
                 (json.dumps(impacts, ensure_ascii=False), row["id"]),
             )
+    db.bump_cve_cache_version()
     return {"total_scanned": total, "matched_articles": matched_count}

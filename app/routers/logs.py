@@ -9,8 +9,8 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 
 from app.database import db
-from app.security import require_auth
-from app.services.activity_logger import record_audit_log
+from app.security import require_auth, sanitize_csv_cell
+from app.services.activity_logger import cleanup_old_logs, get_actor_name, record_audit_log, record_auth_log
 from app.services.dispatcher import get_channel_by_id, send_article_to_channel
 
 router = APIRouter(prefix="/api/logs", tags=["logs"], dependencies=[Depends(require_auth)])
@@ -44,6 +44,15 @@ def get_logs_summary() -> dict[str, Any]:
         "audit": {"total": audit_total, "issues": audit_failed},
         "bot_commands": {"total": bot_total, "issues": bot_issues},
     }
+
+
+@router.post("/cleanup")
+def run_log_retention_cleanup(
+    request: Request,
+    user_ctx: dict[str, Any] = Depends(require_auth),
+) -> dict[str, Any]:
+    deleted = cleanup_old_logs(user_ctx=user_ctx, request=request)
+    return {"ok": True, **deleted}
 
 
 # ---------- 1. Delivery Logs (Backwards-Compatible /api/logs) ----------
@@ -231,7 +240,14 @@ def clear_auth_logs(
         resource_name="auth_logs",
         user_ctx=user_ctx,
         request=request,
-        details={"category": "auth", "deleted": deleted},
+        details={"category": "auth", "deleted": deleted, "sentinel": True},
+    )
+    record_auth_log(
+        event_type="logs_clear",
+        username=get_actor_name(user_ctx),
+        status="success",
+        request=request,
+        detail=f"인증 로그 {deleted}건 초기화 (감사 기록 보존)",
     )
     return {"ok": True, "deleted": deleted}
 
@@ -277,10 +293,21 @@ def list_audit_logs(
 
 
 @router.delete("/audit")
-def clear_audit_logs() -> dict[str, Any]:
+def clear_audit_logs(
+    request: Request,
+    user_ctx: dict[str, Any] = Depends(require_auth),
+) -> dict[str, Any]:
     with db.connection() as conn:
         cur = conn.execute("DELETE FROM audit_logs")
         deleted = cur.rowcount
+    record_audit_log(
+        action="logs.clear",
+        resource_type="logs",
+        resource_name="audit_logs",
+        user_ctx=user_ctx,
+        request=request,
+        details={"category": "audit", "deleted": deleted, "sentinel": True},
+    )
     return {"ok": True, "deleted": deleted}
 
 
@@ -396,9 +423,9 @@ def export_logs(
 
     buf = io.StringIO()
     writer = csv.writer(buf)
-    writer.writerow(columns)
+    writer.writerow([sanitize_csv_cell(col) for col in columns])
     for row in items:
-        writer.writerow([row.get(col, "") for col in columns])
+        writer.writerow([sanitize_csv_cell(row.get(col, "")) for col in columns])
     filename = f"vulnwatch_{category}_logs_{stamp}.csv"
     return Response(
         content=buf.getvalue().encode("utf-8-sig"),

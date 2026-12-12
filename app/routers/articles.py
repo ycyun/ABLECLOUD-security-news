@@ -10,8 +10,9 @@ from app.database import db
 from app.security import require_auth
 from app.services.activity_logger import record_audit_log
 from app.services.asset_matcher import build_asset_impact_groups
-from app.services.cve_service import count_impacted_cves_by_tag
+from app.services.cve_service import count_impacted_cves_with_triage
 from app.services.dispatcher import dispatch_article
+from app.services.pattern_matcher import build_search_query_matcher
 from app.services.summarizer import summarize_article
 
 router = APIRouter(prefix="/api", tags=["articles"], dependencies=[Depends(require_auth)])
@@ -65,7 +66,7 @@ def get_dashboard_stats(
         logs_failed = conn.execute("SELECT COUNT(*) AS c FROM delivery_logs WHERE status = 'failed'").fetchone()["c"]
         last_sync = conn.execute("SELECT MAX(last_fetched_at) AS t FROM feeds").fetchone()["t"] or ""
 
-    _, total_impacted_cves = count_impacted_cves_by_tag()
+    triage_stats = count_impacted_cves_with_triage()
     total_logs = logs_sent + logs_failed
     success_rate = round((logs_sent / total_logs) * 100, 1) if total_logs > 0 else 100.0
     return {
@@ -73,7 +74,14 @@ def get_dashboard_stats(
         "today_articles": today_articles,
         "urgent_articles": urgent_articles,
         "asset_impacted_articles": asset_impacted,
-        "asset_impacted_cves": total_impacted_cves,
+        "total_detected_cves": triage_stats["total_detected_cves"],
+        "critical_cves": triage_stats["critical_cves"],
+        "high_cves": triage_stats["high_cves"],
+        "asset_impacted_cves": triage_stats["total_impacted_cves"],
+        "unresolved_impacted_cves": triage_stats["unresolved_impacted_cves"],
+        "resolved_impacted_cves": triage_stats["resolved_impacted_cves"],
+        "unresolved_triage_pairs": triage_stats["unresolved_triage_pairs"],
+        "resolved_triage_pairs": triage_stats["resolved_triage_pairs"],
         "active_feeds": active_feeds,
         "total_feeds": total_feeds,
         "active_channels": active_channels,
@@ -106,15 +114,69 @@ def list_articles(
     if asset_impacted_only:
         clauses.append("a.affected_assets_json != '[]' AND a.affected_assets_json != ''")
     if asset_tag.strip():
-        clauses.append("a.affected_assets_json LIKE ?")
-        params.append(f'%"{asset_tag.strip()}"%')
-    if search.strip():
-        like = f"%{search.strip()}%"
-        clauses.append("(a.title LIKE ? OR a.raw_summary LIKE ? OR a.ai_summary LIKE ? OR a.cve_ids LIKE ?)")
-        params.extend([like, like, like, like])
+        clauses.append(
+            """
+            EXISTS (
+                SELECT 1
+                FROM json_each(CASE WHEN json_valid(a.affected_assets_json) THEN a.affected_assets_json ELSE '[]' END) AS je
+                WHERE json_extract(je.value, '$.tag') = ?
+            )
+            """
+        )
+        params.append(asset_tag.strip())
+    raw_search = search.strip()
+    is_pattern_search = bool(
+        raw_search
+        and (
+            "*" in raw_search
+            or "?" in raw_search
+            or (len(raw_search) >= 2 and raw_search.startswith("/") and raw_search.endswith("/"))
+        )
+    )
+    if raw_search and not is_pattern_search:
+        like = f"%{raw_search}%"
+        clauses.append(
+            "(a.title LIKE ? OR a.raw_summary LIKE ? OR a.ai_summary LIKE ? OR a.cve_ids LIKE ? OR a.affected_assets_json LIKE ?)"
+        )
+        params.extend([like, like, like, like, like])
 
     where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     offset = (page - 1) * page_size
+
+    if is_pattern_search:
+        matcher = build_search_query_matcher(raw_search)
+        with db.connection() as conn:
+            all_rows = conn.execute(
+                f"""
+                SELECT a.*, f.name AS feed_name, f.source_group
+                FROM articles a
+                JOIN feeds f ON f.id = a.feed_id
+                {where_sql}
+                ORDER BY a.published_at DESC, a.id DESC
+                """,
+                params,
+            ).fetchall()
+        matched_items: list[dict[str, Any]] = []
+        for r in all_rows:
+            hydrated = _hydrate_article(r)
+            asset_tags = [a.get("tag", "") for a in (hydrated.get("affected_assets") or []) if a.get("tag")]
+            asset_prods = [
+                m.get("product") or m.get("package_name") or ""
+                for a in (hydrated.get("affected_assets") or [])
+                for m in (a.get("matches") or [])
+                if (m.get("product") or m.get("package_name"))
+            ]
+            if matcher(
+                (*hydrated["cve_list"], *asset_tags, *asset_prods),
+                (hydrated.get("title") or "", hydrated.get("raw_summary") or "", hydrated.get("ai_summary") or ""),
+            ):
+                matched_items.append(hydrated)
+        return {
+            "total": len(matched_items),
+            "page": page,
+            "page_size": page_size,
+            "items": matched_items[offset : offset + page_size],
+        }
 
     with db.connection() as conn:
         total = conn.execute(

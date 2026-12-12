@@ -5,10 +5,12 @@ import logging
 import re
 from html.parser import HTMLParser
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
 from app.database import db
+from app.network_policy import OutboundPolicyError, safe_async_request
 from app.services.rpm_parser import normalize_product_name
 
 logger = logging.getLogger(__name__)
@@ -234,13 +236,36 @@ def parse_boho_affected_table(html_text: str, cve_id: str | None = None) -> list
     return extracted
 
 
+ALLOWED_BOHO_HOSTS = frozenset({"boho.or.kr", "www.boho.or.kr"})
+
+
+def is_allowed_boho_url(url: str) -> bool:
+    """Allow only http(s) URLs targeting boho.or.kr or www.boho.or.kr."""
+    cleaned = (url or "").strip()
+    if not cleaned:
+        return False
+    try:
+        parsed = urlparse(cleaned)
+    except Exception:
+        return False
+    scheme = (parsed.scheme or "").lower()
+    hostname = (parsed.hostname or "").rstrip(".").lower()
+    return scheme in {"http", "https"} and hostname in ALLOWED_BOHO_HOSTS
+
+
+def _validate_boho_url(url: str) -> str:
+    if not is_allowed_boho_url(url):
+        raise OutboundPolicyError(f"허용되지 않은 보호나라 도메인 URL입니다: {url}")
+    return url.strip()
+
+
 def _find_boho_urls_for_cve(cve_id: str, related_articles: list[dict[str, Any]]) -> list[str]:
     """Find boho.or.kr advisory URLs directly linked to the CVE or sharing the same advisory title."""
     urls: list[str] = []
     titles: list[str] = []
     for art in related_articles:
         link = (art.get("link") or "").strip()
-        if "boho.or.kr" in link and link not in urls:
+        if is_allowed_boho_url(link) and link not in urls:
             urls.append(link)
         title = (art.get("title") or "").strip()
         if title and title not in titles:
@@ -255,12 +280,18 @@ def _find_boho_urls_for_cve(cve_id: str, related_articles: list[dict[str, Any]])
                     (t,),
                 ).fetchall()
                 for r in rows:
-                    if r["link"] not in urls:
-                        urls.append(r["link"])
+                    row_link = (r["link"] or "").strip()
+                    if is_allowed_boho_url(row_link) and row_link not in urls:
+                        urls.append(row_link)
     return urls[:2]
 
 
-async def fetch_boho_affected_products(cve_id: str, related_articles: list[dict[str, Any]]) -> list[dict[str, Any]]:
+async def fetch_boho_affected_products(
+    cve_id: str,
+    related_articles: list[dict[str, Any]],
+    *,
+    client: httpx.AsyncClient | None = None,
+) -> list[dict[str, Any]]:
     """Fetch and parse the '영향을 받는 제품 및 해결 방안' HTML table from matching BoHoNaRa advisories."""
     urls = _find_boho_urls_for_cve(cve_id, related_articles)
     if not urls:
@@ -271,14 +302,30 @@ async def fetch_boho_affected_products(cve_id: str, related_articles: list[dict[
         "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
     }
     collected: list[dict[str, Any]] = []
-    async with httpx.AsyncClient(timeout=12.0, follow_redirects=True, headers=headers) as client:
+
+    async def _fetch_all(active_client: httpx.AsyncClient, req_headers: dict[str, str] | None) -> None:
         for url in urls:
             try:
-                resp = await client.get(url)
+                resp = await safe_async_request(
+                    "GET",
+                    url,
+                    client=active_client,
+                    timeout=12.0,
+                    headers=req_headers,
+                    max_redirects=5,
+                    max_bytes=5 * 1024 * 1024,
+                    url_validator=_validate_boho_url,
+                )
                 if resp.status_code != 200:
                     continue
                 rows = parse_boho_affected_table(resp.text, cve_id=cve_id)
                 collected.extend(rows)
             except Exception as exc:
                 logger.warning("BoHoNaRa table fetch failed (%s): %s", url, exc)
+
+    if client is not None:
+        await _fetch_all(client, headers)
+    else:
+        async with httpx.AsyncClient(timeout=12.0, follow_redirects=False, headers=headers) as owned_client:
+            await _fetch_all(owned_client, None)
     return collected

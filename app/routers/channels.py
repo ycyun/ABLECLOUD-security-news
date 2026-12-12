@@ -7,7 +7,8 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field
 
 from app.database import db, utc_now_iso
-from app.security import is_masked_placeholder, mask_secret, require_auth, validate_http_url
+from app.network_policy import validate_outbound_url
+from app.security import decrypt_secret_safe, encrypt_secret, is_masked_placeholder, mask_secret, require_auth
 from app.services.activity_logger import record_audit_log
 from app.services.delivery_policy import (
     DELIVERY_OVERRIDE_KEYS,
@@ -52,8 +53,12 @@ def _sanitize_channel_for_ui(
     masked_cfg: dict[str, Any] = {}
     for k, v in cfg.items():
         if k in SECRET_CONFIG_KEYS and isinstance(v, str) and v.strip():
-            masked_cfg[k] = mask_secret(v)
-            masked_cfg[f"{k}_set"] = True
+            plain = decrypt_secret_safe(v)
+            if plain.strip():
+                masked_cfg[k] = mask_secret(plain)
+                masked_cfg[f"{k}_set"] = True
+            else:
+                masked_cfg[k] = ""
         else:
             masked_cfg[k] = v
     return {
@@ -91,13 +96,22 @@ def _merge_config(existing_cfg: dict[str, Any], incoming_cfg: dict[str, Any], pl
                 # Keep existing secret if left empty or masked
                 continue
             if k == "webhook_url" and isinstance(v, str) and v.strip():
-                validate_http_url(v)
+                v = validate_outbound_url(v)
         merged[k] = v
     if platform == "synology" and "verify_ssl" not in merged:
         merged["verify_ssl"] = False
     if platform == "telegram" and "enable_polling" not in merged:
         merged["enable_polling"] = True
     return merged
+
+
+def _encrypt_channel_config_secrets(cfg: dict[str, Any]) -> dict[str, Any]:
+    encrypted = dict(cfg)
+    for key in SECRET_CONFIG_KEYS:
+        val = encrypted.get(key)
+        if isinstance(val, str) and val.strip():
+            encrypted[key] = encrypt_secret(val)
+    return encrypted
 
 
 async def _reload_workers() -> None:
@@ -139,7 +153,7 @@ async def create_channel(
                 body.platform,
                 body.name.strip(),
                 1 if body.enabled else 0,
-                json.dumps(cfg, ensure_ascii=False),
+                json.dumps(_encrypt_channel_config_secrets(cfg), ensure_ascii=False),
                 body.include_keywords.strip(),
                 body.exclude_keywords.strip(),
                 json.dumps(body.feed_ids),
@@ -198,7 +212,7 @@ async def update_channel(
                 body.platform,
                 body.name.strip(),
                 1 if body.enabled else 0,
-                json.dumps(cfg, ensure_ascii=False),
+                json.dumps(_encrypt_channel_config_secrets(cfg), ensure_ascii=False),
                 body.include_keywords.strip(),
                 body.exclude_keywords.strip(),
                 json.dumps(body.feed_ids),
@@ -250,7 +264,7 @@ def update_channel_delivery_policy(
     with db.connection() as conn:
         conn.execute(
             "UPDATE channels SET config_json = ?, updated_at = ? WHERE id = ?",
-            (json.dumps(cfg, ensure_ascii=False), now, channel_id),
+            (json.dumps(_encrypt_channel_config_secrets(cfg), ensure_ascii=False), now, channel_id),
         )
 
     updated = get_channel_by_id(channel_id)

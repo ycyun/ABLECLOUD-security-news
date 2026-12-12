@@ -3,14 +3,18 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from typing import Any
+from typing import Any, Awaitable, Callable
+from urllib.parse import quote
 from weakref import WeakKeyDictionary
 
 import httpx
 
 from app.database import db
+from app.network_policy import safe_async_request
+from app.security import decrypt_secret_safe, redact_sensitive_urls, sanitize_http_url
 from app.services.activity_logger import record_bot_command_log
 from app.services.asset_matcher import format_asset_impact_report, format_asset_impact_summary
+from app.services.bot_access import check_or_register_bot_user
 from app.services.command_handler import extract_bot_command_name, handle_bot_command
 from app.services.delivery_policy import build_retry_schedule, parse_retry_after_header
 
@@ -30,7 +34,55 @@ def _get_webhook_lock(url_key: str) -> asyncio.Lock:
     return lock
 
 
-def build_discord_article_payload(article: dict[str, Any]) -> dict[str, Any]:
+def _resolve_article_deep_url(article: dict[str, Any], public_base_url: str | None = None) -> str:
+    raw_base = db.get_public_base_url() if public_base_url is None else public_base_url
+    base_url = sanitize_http_url(raw_base).rstrip("/")
+    if not base_url:
+        return ""
+
+    first_cve = ""
+    for item in article.get("enriched_cves") or []:
+        if isinstance(item, dict) and item.get("cve_id"):
+            first_cve = str(item["cve_id"]).strip().upper()
+            if first_cve:
+                break
+    if not first_cve and article.get("cve_ids"):
+        for part in str(article.get("cve_ids")).split(","):
+            cand = part.strip().upper()
+            if cand:
+                first_cve = cand
+                break
+    if first_cve:
+        return sanitize_http_url(f"{base_url}/cve/{quote(first_cve, safe='')}")
+
+    first_tag = ""
+    for item in article.get("affected_assets") or []:
+        if isinstance(item, dict) and item.get("tag"):
+            first_tag = str(item["tag"]).strip()
+            if first_tag:
+                break
+    if first_tag:
+        return sanitize_http_url(f"{base_url}/?asset={quote(first_tag, safe='')}")
+
+    return sanitize_http_url(f"{base_url}/")
+
+
+def _resolve_cve_deep_url(raw_cve_id: str, public_base_url: str | None = None) -> str:
+    raw_base = db.get_public_base_url() if public_base_url is None else public_base_url
+    base_url = sanitize_http_url(raw_base).rstrip("/")
+    if not base_url:
+        return ""
+    cve_clean = (raw_cve_id or "").strip().upper()
+    if not cve_clean:
+        return sanitize_http_url(f"{base_url}/")
+    return sanitize_http_url(f"{base_url}/cve/{quote(cve_clean, safe='')}")
+
+
+def build_discord_article_payload(
+    article: dict[str, Any],
+    *,
+    public_base_url: str | None = None,
+) -> dict[str, Any]:
     """Build a Discord Webhook Embed JSON payload for a security advisory."""
     urgent = bool(article.get("is_urgent"))
     assets = article.get("affected_assets") or []
@@ -71,9 +123,13 @@ def build_discord_article_payload(article: dict[str, Any]) -> dict[str, Any]:
     if article.get("matched_keywords"):
         fields.append({"name": "매칭 키워드", "value": article["matched_keywords"][:200], "inline": True})
 
+    deep_url = _resolve_article_deep_url(article, public_base_url)
+    if deep_url:
+        fields.append({"name": "📊 VulnWatch 대시보드", "value": f"[대시보드에서 상세 보기]({deep_url})", "inline": False})
+
     embed = {
         "title": f"{title_prefix}{article.get('title', '')}"[:256],
-        "url": article.get("link") or None,
+        "url": sanitize_http_url(article.get("link")) or None,
         "description": summary or "원문 링크를 통해 상세 내용을 확인하세요.",
         "color": color,
         "fields": fields,
@@ -85,7 +141,11 @@ def build_discord_article_payload(article: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def build_discord_cve_payload(cve_data: dict[str, Any]) -> dict[str, Any]:
+def build_discord_cve_payload(
+    cve_data: dict[str, Any],
+    *,
+    public_base_url: str | None = None,
+) -> dict[str, Any]:
     cve_id = cve_data.get("cve_id", "")
     score = cve_data.get("cvss_score")
     sev = (cve_data.get("cvss_severity") or "UNKNOWN").upper()
@@ -94,8 +154,9 @@ def build_discord_cve_payload(cve_data: dict[str, Any]) -> dict[str, Any]:
 
     asset_report = format_asset_impact_report(cve_data.get("affected_assets") or [])
     related = cve_data.get("related_articles") or []
-    nvd_url = cve_data.get("nvd_url") or f"https://nvd.nist.gov/vuln/detail/{cve_id}"
-    primary_url = (related[0].get("link") if related and related[0].get("link") else nvd_url)
+    nvd_url = sanitize_http_url(cve_data.get("nvd_url")) or f"https://nvd.nist.gov/vuln/detail/{cve_id}"
+    first_link = sanitize_http_url(related[0].get("link")) if related else ""
+    primary_url = first_link or nvd_url
 
     fields: list[dict[str, Any]] = [
         {"name": "CVSS 점수", "value": f"{score:.1f} ({sev})" if isinstance(score, (int, float)) else sev, "inline": True},
@@ -111,7 +172,7 @@ def build_discord_cve_payload(cve_data: dict[str, Any]) -> dict[str, Any]:
         for a in related[:5]:
             src = a.get("source_group") or a.get("feed_name") or "국내공지"
             title = a.get("title") or ""
-            link = a.get("link") or ""
+            link = sanitize_http_url(a.get("link"))
             dt = (a.get("published_at") or "")[:10]
             if link:
                 kor_lines.append(f"▶ **[{src}]** [{title}]({link}) `{dt}`")
@@ -126,6 +187,10 @@ def build_discord_cve_payload(cve_data: dict[str, Any]) -> dict[str, Any]:
         )
 
     fields.append({"name": "🌐 NVD 영문 원문", "value": f"[{cve_id} NVD 상세 보기]({nvd_url})", "inline": False})
+
+    deep_url = _resolve_cve_deep_url(cve_id, public_base_url)
+    if deep_url:
+        fields.append({"name": "📊 VulnWatch 대시보드", "value": f"[상세 / 자산 영향 보기]({deep_url})", "inline": False})
 
     embed = {
         "title": f"🔍 [CVE 요약] {cve_id}",
@@ -166,21 +231,22 @@ async def send_discord_webhook(
                             await asyncio.sleep(wait_sec)
 
                 try:
-                    resp = await client.post(url, json=payload)
+                    resp = await safe_async_request("POST", url, client=client, json_body=payload)
                 except httpx.RequestError as exc:
                     _WEBHOOK_LAST_SENT[url] = time.monotonic()
+                    safe_exc = redact_sensitive_urls(str(exc))
                     if attempt < len(retry_delays):
                         delay = retry_delays[attempt]
                         logger.warning(
                             "Discord Webhook network error (%s); retrying (%d/%d) in %.1fs",
-                            exc,
+                            safe_exc,
                             attempt + 1,
                             len(retry_delays),
                             delay,
                         )
                         await asyncio.sleep(delay)
                         continue
-                    raise RuntimeError(f"Discord Webhook 연결 오류: {exc}") from exc
+                    raise RuntimeError(f"Discord Webhook 연결 오류: {safe_exc}") from exc
 
                 _WEBHOOK_LAST_SENT[url] = time.monotonic()
                 if resp.status_code in {200, 204}:
@@ -208,7 +274,86 @@ async def send_discord_webhook(
                     await asyncio.sleep(delay)
                     continue
 
-                raise RuntimeError(f"Discord Webhook 전송 실패 (HTTP {resp.status_code}): {resp.text[:200]}")
+                raise RuntimeError(
+                    f"Discord Webhook 전송 실패 (HTTP {resp.status_code}): {redact_sensitive_urls(resp.text[:200])}"
+                )
+
+
+async def handle_discord_message(
+    message: Any,
+    bot_user: Any = None,
+    send_fn: Callable[[str], Awaitable[Any]] | None = None,
+) -> None:
+    """Handle an interactive Discord message enforcing the bot_users whitelist."""
+    author = getattr(message, "author", None)
+    if bot_user is not None and author == bot_user:
+        return
+    content = (getattr(message, "content", None) or "").strip()
+    if not content:
+        return
+    if not (content.startswith(("!", "/")) or content.upper().startswith("CVE-")):
+        return
+
+    started = time.perf_counter()
+    uid = str(getattr(author, "id", "") or "").strip()
+    username = str(getattr(author, "name", "") or "").strip()
+    display_name = str(
+        getattr(author, "display_name", "") or getattr(author, "global_name", "") or ""
+    ).strip()
+    channel = getattr(message, "channel", None)
+    channel_ref = str(getattr(channel, "name", "") or getattr(channel, "id", "") or channel or "").strip()
+    sender_label = str(author or username or uid)
+    cmd_name = extract_bot_command_name(content)
+    reply_sender = send_fn if send_fn is not None else channel.send
+
+    allowed, access_status, notice = check_or_register_bot_user(
+        "discord",
+        uid,
+        username=username,
+        display_name=display_name,
+        channel_ref=channel_ref,
+        command=cmd_name,
+    )
+    if not allowed:
+        record_bot_command_log(
+            platform="discord",
+            channel_ref=channel_ref,
+            sender=sender_label,
+            command=cmd_name,
+            raw_text=content,
+            status="rejected",
+            duration_ms=int((time.perf_counter() - started) * 1000),
+            error_message=f"bot_access:{access_status}",
+        )
+        if notice is not None:
+            await reply_sender(notice[:1990])
+        return
+
+    try:
+        reply = await handle_bot_command(content, fmt="discord")
+        await reply_sender(reply[:1990])
+        record_bot_command_log(
+            platform="discord",
+            channel_ref=channel_ref,
+            sender=sender_label,
+            command=cmd_name,
+            raw_text=content,
+            status="ok",
+            response_preview=reply[:300],
+            duration_ms=int((time.perf_counter() - started) * 1000),
+        )
+    except Exception as cmd_exc:
+        record_bot_command_log(
+            platform="discord",
+            channel_ref=channel_ref,
+            sender=sender_label,
+            command=cmd_name,
+            raw_text=content,
+            status="error",
+            duration_ms=int((time.perf_counter() - started) * 1000),
+            error_message=redact_sensitive_urls(str(cmd_exc))[:400],
+        )
+        raise
 
 
 class DiscordBotManager:
@@ -226,7 +371,7 @@ class DiscordBotManager:
             ).fetchall()
         for row in rows:
             cfg = db.parse_json_field(row["config_json"], {})
-            tok = (cfg.get("bot_token") or "").strip()
+            tok = decrypt_secret_safe(cfg.get("bot_token")).strip()
             if tok and cfg.get("enable_bot", False):
                 desired_tokens.add(tok)
 
@@ -267,39 +412,7 @@ class DiscordBotManager:
 
         @client.event
         async def on_message(message: Any) -> None:
-            if message.author == client.user:
-                return
-            content = (message.content or "").strip()
-            if not content:
-                return
-            if content.startswith(("!", "/")) or content.upper().startswith("CVE-"):
-                started = time.perf_counter()
-                cmd_name = extract_bot_command_name(content)
-                try:
-                    reply = await handle_bot_command(content, fmt="discord")
-                    await message.channel.send(reply[:1990])
-                    record_bot_command_log(
-                        platform="discord",
-                        channel_ref=str(getattr(message.channel, "name", "") or message.channel),
-                        sender=str(message.author),
-                        command=cmd_name,
-                        raw_text=content,
-                        status="ok",
-                        response_preview=reply[:300],
-                        duration_ms=int((time.perf_counter() - started) * 1000),
-                    )
-                except Exception as cmd_exc:
-                    record_bot_command_log(
-                        platform="discord",
-                        channel_ref=str(getattr(message.channel, "name", "") or message.channel),
-                        sender=str(message.author),
-                        command=cmd_name,
-                        raw_text=content,
-                        status="error",
-                        duration_ms=int((time.perf_counter() - started) * 1000),
-                        error_message=str(cmd_exc)[:400],
-                    )
-                    raise
+            await handle_discord_message(message, client.user)
 
         try:
             logger.info("Starting interactive Discord bot worker")
@@ -307,7 +420,7 @@ class DiscordBotManager:
         except asyncio.CancelledError:
             await client.close()
         except Exception as exc:
-            logger.warning("Discord bot stopped with error: %s", exc)
+            logger.warning("Discord bot stopped with error: %s", redact_sensitive_urls(str(exc)))
 
 
 discord_bot_manager = DiscordBotManager()
