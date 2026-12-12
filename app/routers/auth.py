@@ -115,6 +115,7 @@ def auth_status(vw_session: str | None = Cookie(default=None, alias=SESSION_COOK
         "needs_setup": auth_enabled and not has_user,
         "authenticated": authenticated,
         "username": payload["u"] if payload else ("anonymous" if not auth_enabled else None),
+        "branding": db.get_branding(),
     }
 
 

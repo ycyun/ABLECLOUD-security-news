@@ -17,6 +17,14 @@ from app.services.asset_matcher import format_asset_impact_report, format_asset_
 from app.services.bot_access import check_or_register_bot_user
 from app.services.command_handler import extract_bot_command_name, handle_bot_command
 from app.services.delivery_policy import build_retry_schedule, parse_retry_after_header
+from app.services.message_templates import (
+    render_custom_article_message,
+    render_custom_cve_message,
+    resolve_article_context_deep_url,
+    resolve_article_feed_url,
+    resolve_cve_deep_url,
+    resolve_effective_template,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -35,55 +43,25 @@ def _get_webhook_lock(url_key: str) -> asyncio.Lock:
 
 
 def _resolve_article_deep_url(article: dict[str, Any], public_base_url: str | None = None) -> str:
-    raw_base = db.get_public_base_url() if public_base_url is None else public_base_url
-    base_url = sanitize_http_url(raw_base).rstrip("/")
-    if not base_url:
-        return ""
-
-    first_cve = ""
-    for item in article.get("enriched_cves") or []:
-        if isinstance(item, dict) and item.get("cve_id"):
-            first_cve = str(item["cve_id"]).strip().upper()
-            if first_cve:
-                break
-    if not first_cve and article.get("cve_ids"):
-        for part in str(article.get("cve_ids")).split(","):
-            cand = part.strip().upper()
-            if cand:
-                first_cve = cand
-                break
-    if first_cve:
-        return sanitize_http_url(f"{base_url}/cve/{quote(first_cve, safe='')}")
-
-    first_tag = ""
-    for item in article.get("affected_assets") or []:
-        if isinstance(item, dict) and item.get("tag"):
-            first_tag = str(item["tag"]).strip()
-            if first_tag:
-                break
-    if first_tag:
-        return sanitize_http_url(f"{base_url}/?asset={quote(first_tag, safe='')}")
-
-    return sanitize_http_url(f"{base_url}/")
+    return resolve_article_context_deep_url(article, public_base_url)
 
 
 def _resolve_cve_deep_url(raw_cve_id: str, public_base_url: str | None = None) -> str:
-    raw_base = db.get_public_base_url() if public_base_url is None else public_base_url
-    base_url = sanitize_http_url(raw_base).rstrip("/")
-    if not base_url:
-        return ""
-    cve_clean = (raw_cve_id or "").strip().upper()
-    if not cve_clean:
-        return sanitize_http_url(f"{base_url}/")
-    return sanitize_http_url(f"{base_url}/cve/{quote(cve_clean, safe='')}")
+    return resolve_cve_deep_url(raw_cve_id, public_base_url)
 
 
 def build_discord_article_payload(
     article: dict[str, Any],
     *,
     public_base_url: str | None = None,
+    channel: dict[str, Any] | None = None,
+    template_override: str | None = None,
 ) -> dict[str, Any]:
     """Build a Discord Webhook Embed JSON payload for a security advisory."""
+    branding = db.get_branding()
+    brand_name = branding["brand_name"]
+    bot_name = branding["effective_bot_name"]
+
     urgent = bool(article.get("is_urgent"))
     assets = article.get("affected_assets") or []
     asset_report = format_asset_impact_report(assets)
@@ -98,6 +76,28 @@ def build_discord_article_payload(
         color = 0x3B82F6  # Blue - general notice
 
     title_prefix = "🚨 [긴급] " if urgent else "🛡️ "
+
+    custom_tpl = resolve_effective_template("article", channel=channel, override_template=template_override)
+    if custom_tpl:
+        rendered_desc = render_custom_article_message(
+            article,
+            custom_tpl,
+            platform="discord",
+            public_base_url=public_base_url,
+            branding=branding,
+        )
+        embed = {
+            "title": f"{title_prefix}{article.get('title', '')}"[:256],
+            "url": sanitize_http_url(article.get("link")) or None,
+            "description": rendered_desc[:3900] or "원문 링크를 통해 상세 내용을 확인하세요.",
+            "color": color,
+            "footer": {"text": f"{brand_name} · 보호나라 / KNVD / KISA 보안 알림"},
+        }
+        return {
+            "username": bot_name,
+            "embeds": [embed],
+        }
+
     summary = (article.get("ai_summary") or article.get("raw_summary") or "").strip()
     if len(summary) > 1500:
         summary = summary[:1499].rstrip() + "…"
@@ -123,9 +123,15 @@ def build_discord_article_payload(
     if article.get("matched_keywords"):
         fields.append({"name": "매칭 키워드", "value": article["matched_keywords"][:200], "inline": True})
 
+    feed_url = resolve_article_feed_url(article, public_base_url)
     deep_url = _resolve_article_deep_url(article, public_base_url)
-    if deep_url:
-        fields.append({"name": "📊 VulnWatch 대시보드", "value": f"[대시보드에서 상세 보기]({deep_url})", "inline": False})
+    dash_links: list[str] = []
+    if feed_url:
+        dash_links.append(f"[📰 보안 피드에서 보기]({feed_url})")
+    if deep_url and deep_url != feed_url:
+        dash_links.append(f"[📊 상세 / 자산 영향 보기]({deep_url})")
+    if dash_links:
+        fields.append({"name": f"📊 {brand_name} 대시보드", "value": " · ".join(dash_links), "inline": False})
 
     embed = {
         "title": f"{title_prefix}{article.get('title', '')}"[:256],
@@ -133,10 +139,10 @@ def build_discord_article_payload(
         "description": summary or "원문 링크를 통해 상세 내용을 확인하세요.",
         "color": color,
         "fields": fields,
-        "footer": {"text": "VulnWatch · 보호나라 / KNVD / KISA 보안 알림"},
+        "footer": {"text": f"{brand_name} · 보호나라 / KNVD / KISA 보안 알림"},
     }
     return {
-        "username": "VulnWatch 보안봇",
+        "username": bot_name,
         "embeds": [embed],
     }
 
@@ -145,7 +151,13 @@ def build_discord_cve_payload(
     cve_data: dict[str, Any],
     *,
     public_base_url: str | None = None,
+    channel: dict[str, Any] | None = None,
+    template_override: str | None = None,
 ) -> dict[str, Any]:
+    branding = db.get_branding()
+    brand_name = branding["brand_name"]
+    bot_name = branding["effective_bot_name"]
+
     cve_id = cve_data.get("cve_id", "")
     score = cve_data.get("cvss_score")
     sev = (cve_data.get("cvss_severity") or "UNKNOWN").upper()
@@ -157,6 +169,24 @@ def build_discord_cve_payload(
     nvd_url = sanitize_http_url(cve_data.get("nvd_url")) or f"https://nvd.nist.gov/vuln/detail/{cve_id}"
     first_link = sanitize_http_url(related[0].get("link")) if related else ""
     primary_url = first_link or nvd_url
+
+    custom_tpl = resolve_effective_template("cve", channel=channel, override_template=template_override)
+    if custom_tpl:
+        rendered_desc = render_custom_cve_message(
+            cve_data,
+            custom_tpl,
+            platform="discord",
+            public_base_url=public_base_url,
+            branding=branding,
+        )
+        embed = {
+            "title": f"🔍 [CVE 요약] {cve_id}",
+            "url": primary_url,
+            "description": rendered_desc[:3900],
+            "color": color,
+            "footer": {"text": f"{brand_name} · CVE 분석 리포트"},
+        }
+        return {"username": bot_name, "embeds": [embed]}
 
     fields: list[dict[str, Any]] = [
         {"name": "CVSS 점수", "value": f"{score:.1f} ({sev})" if isinstance(score, (int, float)) else sev, "inline": True},
@@ -190,7 +220,7 @@ def build_discord_cve_payload(
 
     deep_url = _resolve_cve_deep_url(cve_id, public_base_url)
     if deep_url:
-        fields.append({"name": "📊 VulnWatch 대시보드", "value": f"[상세 / 자산 영향 보기]({deep_url})", "inline": False})
+        fields.append({"name": f"📊 {brand_name} 대시보드", "value": f"[상세 / 자산 영향 보기]({deep_url})", "inline": False})
 
     embed = {
         "title": f"🔍 [CVE 요약] {cve_id}",
@@ -198,9 +228,9 @@ def build_discord_cve_payload(
         "description": (cve_data.get("ai_summary") or cve_data.get("description") or "")[:1800],
         "color": color,
         "fields": fields,
-        "footer": {"text": "VulnWatch · CVE 분석 리포트"},
+        "footer": {"text": f"{brand_name} · CVE 분석 리포트"},
     }
-    return {"username": "VulnWatch 보안봇", "embeds": [embed]}
+    return {"username": bot_name, "embeds": [embed]}
 
 
 async def send_discord_webhook(
@@ -279,10 +309,28 @@ async def send_discord_webhook(
                 )
 
 
+def _resolve_discord_channel_id(token: str) -> int:
+    clean_tok = (token or "").strip()
+    if not clean_tok:
+        return 0
+    matched: list[int] = []
+    with db.connection() as conn:
+        rows = conn.execute(
+            "SELECT id, config_json FROM channels WHERE platform = 'discord' AND enabled = 1 ORDER BY id ASC"
+        ).fetchall()
+    for row in rows:
+        cfg = db.parse_json_field(row["config_json"], {})
+        if decrypt_secret_safe(cfg.get("bot_token")).strip() == clean_tok:
+            matched.append(int(row["id"]))
+    return matched[0] if len(matched) == 1 else 0
+
+
 async def handle_discord_message(
     message: Any,
     bot_user: Any = None,
     send_fn: Callable[[str], Awaitable[Any]] | None = None,
+    *,
+    channel_id: int = 0,
 ) -> None:
     """Handle an interactive Discord message enforcing the bot_users whitelist."""
     author = getattr(message, "author", None)
@@ -313,6 +361,7 @@ async def handle_discord_message(
         display_name=display_name,
         channel_ref=channel_ref,
         command=cmd_name,
+        channel_id=channel_id,
     )
     if not allowed:
         record_bot_command_log(
@@ -412,7 +461,8 @@ class DiscordBotManager:
 
         @client.event
         async def on_message(message: Any) -> None:
-            await handle_discord_message(message, client.user)
+            resolved_ch_id = _resolve_discord_channel_id(token)
+            await handle_discord_message(message, client.user, channel_id=resolved_ch_id)
 
         try:
             logger.info("Starting interactive Discord bot worker")

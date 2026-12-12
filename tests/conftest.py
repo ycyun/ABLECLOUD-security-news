@@ -11,6 +11,7 @@ from app.main import app
 from app.routers.auth import reset_auth_rate_limits
 from app.routers.webhooks import reset_webhook_rate_limit
 from app.services.bot_access import reset_pending_cooldowns
+from app.services.summarizer import reset_ai_profile_cooldowns
 
 
 @pytest.fixture(autouse=True)
@@ -18,10 +19,12 @@ def _reset_in_memory_security_state():
     reset_auth_rate_limits()
     reset_webhook_rate_limit()
     reset_pending_cooldowns()
+    reset_ai_profile_cooldowns()
     yield
     reset_auth_rate_limits()
     reset_webhook_rate_limit()
     reset_pending_cooldowns()
+    reset_ai_profile_cooldowns()
 
 
 @pytest.fixture()

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import base64
+import binascii
 import sqlite3
 import tempfile
 from datetime import datetime
@@ -7,10 +9,10 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, Response, UploadFile
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.config import settings
-from app.database import db
+from app.database import DEFAULT_BRAND_ICON, DEFAULT_BRAND_NAME, DEFAULT_OLLAMA_PROMPT, db
 from app.network_policy import normalize_cidr_setting, validate_outbound_url
 from app.security import (
     decrypt_secret_safe,
@@ -25,11 +27,66 @@ from app.services.activity_logger import record_audit_log
 from app.services.asset_matcher import rescan_all_articles
 from app.services.cve_service import invalidate_detected_cves_cache
 from app.services.delivery_policy import get_platform_delivery_defaults, save_platform_delivery_defaults
-from app.services.summarizer import list_ollama_models
+from app.services.message_templates import (
+    ARTICLE_TEMPLATE_VARIABLES,
+    CVE_TEMPLATE_VARIABLES,
+    DEFAULT_ARTICLE_TEMPLATE,
+    DEFAULT_CVE_TEMPLATE,
+    get_global_message_templates,
+    save_global_message_templates,
+)
+from app.services.notifiers.discord_bot import build_discord_article_payload, build_discord_cve_payload
+from app.services.notifiers.synology import build_synology_article_text, build_synology_cve_text
+from app.services.notifiers.telegram import build_telegram_article_html, build_telegram_cve_html
+from app.services.summarizer import list_ollama_models, reset_ai_profile_cooldowns, resolve_provider_base_url
 
 router = APIRouter(prefix="/api/settings", tags=["settings"], dependencies=[Depends(require_auth)])
 
 REQUIRED_DB_TABLES = {"feeds", "articles", "asset_profiles", "app_settings"}
+MAX_BRAND_ICON_DATA_BYTES = 128 * 1024  # 128 KB
+_ALLOWED_IMAGE_PREFIXES: tuple[tuple[str, str, bytes], ...] = (
+    ("data:image/png;base64,", "data:image/png;base64,", b"\x89PNG\r\n\x1a\n"),
+    ("data:image/jpeg;base64,", "data:image/jpeg;base64,", b"\xff\xd8\xff"),
+    ("data:image/jpg;base64,", "data:image/jpeg;base64,", b"\xff\xd8\xff"),
+    ("data:image/gif;base64,", "data:image/gif;base64,", b"GIF8"),
+    ("data:image/webp;base64,", "data:image/webp;base64,", b"RIFF"),
+)
+
+
+def _validate_brand_icon(raw_icon: str) -> str:
+    cleaned = (raw_icon or "").strip()
+    if not cleaned:
+        return DEFAULT_BRAND_ICON
+    low = cleaned.lower()
+    if low.startswith("data:"):
+        for match_prefix, canonical_prefix, magic in _ALLOWED_IMAGE_PREFIXES:
+            if low.startswith(match_prefix):
+                b64_part = cleaned[len(match_prefix) :].strip()
+                try:
+                    decoded = base64.b64decode(b64_part, validate=True)
+                except (binascii.Error, ValueError) as exc:
+                    raise ValueError("올바른 Base64 이미지 데이터가 아닙니다.") from exc
+                if not decoded or len(decoded) > MAX_BRAND_ICON_DATA_BYTES:
+                    raise ValueError("로고 이미지는 128KB 이하의 파일만 업로드할 수 있습니다.")
+                if not decoded.startswith(magic):
+                    raise ValueError("이미지 파일 시그니처가 올바르지 않습니다.")
+                if canonical_prefix.startswith("data:image/webp") and decoded[8:12] != b"WEBP":
+                    raise ValueError("유효한 WebP 이미지가 아닙니다.")
+                return f"{canonical_prefix}{base64.b64encode(decoded).decode('ascii')}"
+        raise ValueError("로고 이미지는 PNG, JPEG, WebP, GIF 형식만 허용됩니다 (SVG 불가).")
+
+    if any(ch in cleaned for ch in ("<", ">", '"', "'")) or "://" in low or low.startswith("javascript:"):
+        raise ValueError("로고 아이콘 텍스트에는 HTML 태그나 URL을 사용할 수 없습니다.")
+    if any(ord(ch) < 32 for ch in cleaned):
+        raise ValueError("로고 아이콘에 제어 문자를 사용할 수 없습니다.")
+    if len(cleaned) > 16:
+        raise ValueError("로고 이모지/아이콘 텍스트는 16자 이하여야 합니다.")
+    return cleaned
+
+
+class TemplatePreviewRequest(BaseModel):
+    kind: str = Field(default="article", pattern="^(article|cve)$")
+    template: str = Field(default="", max_length=4000)
 
 
 class SettingsUpdate(BaseModel):
@@ -42,6 +99,10 @@ class SettingsUpdate(BaseModel):
     ollama_model: str | None = None
     ollama_auto_mode: str | None = None
     ollama_prompt: str | None = None
+    ai_summary_enabled: bool | None = None
+    ai_auto_mode: str | None = None
+    ai_prompt: str | None = None
+    ai_extract_cve_products: bool | None = None
     nvd_api_key: str | None = None
     outbound_blocked_cidrs: str | None = None
     outbound_allowed_cidrs: str | None = None
@@ -54,6 +115,12 @@ class SettingsUpdate(BaseModel):
     public_base_url: str | None = None
     log_retention_days_ops: int | None = None
     log_retention_days_security: int | None = None
+    brand_name: str | None = None
+    brand_subtitle: str | None = None
+    brand_login_subtitle: str | None = None
+    brand_icon: str | None = None
+    brand_bot_name: str | None = None
+    bot_message_templates: dict[str, str | None] | None = None
     channel_delivery_defaults: dict[str, dict[str, Any]] | None = None
 
 
@@ -61,6 +128,7 @@ class SettingsUpdate(BaseModel):
 def get_settings() -> dict[str, Any]:
     raw = db.get_all_settings()
     nvd_key_plain = decrypt_secret_safe(raw.get("nvd_api_key", ""))
+    branding = db.get_branding()
     return {
         "poll_interval_minutes": int(raw.get("poll_interval_minutes", "15")),
         "urgent_keywords": raw.get("urgent_keywords", ""),
@@ -71,6 +139,11 @@ def get_settings() -> dict[str, Any]:
         "ollama_model": raw.get("ollama_model", "llama3.2"),
         "ollama_auto_mode": raw.get("ollama_auto_mode", "urgent"),
         "ollama_prompt": raw.get("ollama_prompt", ""),
+        "ai_summary_enabled": raw.get("ai_summary_enabled", "true").lower() == "true",
+        "ai_auto_mode": raw.get("ollama_auto_mode", "urgent"),
+        "ai_prompt": raw.get("ollama_prompt", DEFAULT_OLLAMA_PROMPT),
+        "default_ai_prompt": DEFAULT_OLLAMA_PROMPT,
+        "ai_extract_cve_products": raw.get("ai_extract_cve_products", "true").lower() == "true",
         "nvd_api_key": mask_secret(nvd_key_plain) if nvd_key_plain else "",
         "nvd_api_key_set": bool(nvd_key_plain),
         "outbound_blocked_cidrs": raw.get("outbound_blocked_cidrs", settings.outbound_blocked_cidrs),
@@ -84,6 +157,21 @@ def get_settings() -> dict[str, Any]:
         "public_base_url": raw.get("public_base_url", settings.public_base_url),
         "log_retention_days_ops": int(raw.get("log_retention_days_ops", "90") or "90"),
         "log_retention_days_security": int(raw.get("log_retention_days_security", "365") or "365"),
+        "brand_name": branding["brand_name"],
+        "brand_subtitle": branding["brand_subtitle"],
+        "brand_login_subtitle": branding["brand_login_subtitle"],
+        "brand_icon": branding["brand_icon"],
+        "brand_bot_name": branding["brand_bot_name"],
+        "effective_bot_name": branding["effective_bot_name"],
+        "bot_message_templates": get_global_message_templates(),
+        "default_bot_message_templates": {
+            "article": DEFAULT_ARTICLE_TEMPLATE,
+            "cve": DEFAULT_CVE_TEMPLATE,
+        },
+        "template_variables": {
+            "article": ARTICLE_TEMPLATE_VARIABLES,
+            "cve": CVE_TEMPLATE_VARIABLES,
+        },
         "channel_delivery_defaults": get_platform_delivery_defaults(),
     }
 
@@ -123,6 +211,10 @@ def update_settings(
         updates["bot_whitelist_enabled"] = "true" if body.bot_whitelist_enabled else "false"
     if body.ollama_enabled is not None:
         updates["ollama_enabled"] = "true" if body.ollama_enabled else "false"
+    if body.ai_summary_enabled is not None:
+        updates["ai_summary_enabled"] = "true" if body.ai_summary_enabled else "false"
+    if body.ai_extract_cve_products is not None:
+        updates["ai_extract_cve_products"] = "true" if body.ai_extract_cve_products else "false"
 
     effective_outbound_blocked = updates.get(
         "outbound_blocked_cidrs",
@@ -159,12 +251,44 @@ def update_settings(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    effective_ai_summary_enabled = (
+        body.ai_summary_enabled
+        if body.ai_summary_enabled is not None
+        else (current_raw.get("ai_summary_enabled", "true").lower() == "true")
+    )
+    if effective_ai_summary_enabled and (
+        "outbound_blocked_cidrs" in updates
+        or "outbound_allowed_cidrs" in updates
+        or body.ai_summary_enabled is True
+    ):
+        with db.connection() as conn:
+            enabled_ai_rows = conn.execute(
+                "SELECT name, provider, base_url FROM ai_profiles WHERE enabled = 1 ORDER BY priority ASC, id ASC"
+            ).fetchall()
+        for prof_row in enabled_ai_rows:
+            eff_prof_url = resolve_provider_base_url(prof_row["provider"], prof_row["base_url"])
+            try:
+                validate_outbound_url(
+                    eff_prof_url,
+                    blocked_cidrs=effective_outbound_blocked,
+                    allowed_cidrs=effective_outbound_allowed,
+                )
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"활성 AI 프로필({prof_row['name']}) URL 정책 위반: {exc}",
+                ) from exc
+
     if body.ollama_model is not None:
         updates["ollama_model"] = body.ollama_model.strip()
     if body.ollama_auto_mode is not None and body.ollama_auto_mode in {"off", "urgent", "all"}:
         updates["ollama_auto_mode"] = body.ollama_auto_mode
+    if body.ai_auto_mode is not None and body.ai_auto_mode in {"off", "urgent", "all"}:
+        updates["ollama_auto_mode"] = body.ai_auto_mode
     if body.ollama_prompt is not None:
         updates["ollama_prompt"] = body.ollama_prompt.strip()
+    if body.ai_prompt is not None:
+        updates["ollama_prompt"] = body.ai_prompt.strip()
     if body.skip_initial_sync_notifications is not None:
         updates["skip_initial_sync_notifications"] = "true" if body.skip_initial_sync_notifications else "false"
     if body.auto_cve_enrich is not None:
@@ -193,6 +317,42 @@ def update_settings(
     if body.nvd_api_key is not None and not is_masked_placeholder(body.nvd_api_key):
         cleaned_key = body.nvd_api_key.strip()
         updates["nvd_api_key"] = encrypt_secret(cleaned_key) if cleaned_key else ""
+
+    if body.brand_name is not None:
+        cleaned_bname = body.brand_name.strip()
+        if len(cleaned_bname) > 40:
+            raise HTTPException(status_code=400, detail="서비스 이름(brand_name)은 40자 이하여야 합니다.")
+        if any(ord(ch) < 32 for ch in cleaned_bname):
+            raise HTTPException(status_code=400, detail="서비스 이름에 제어 문자를 사용할 수 없습니다.")
+        updates["brand_name"] = cleaned_bname or DEFAULT_BRAND_NAME
+    if body.brand_subtitle is not None:
+        cleaned_bsub = body.brand_subtitle.strip()
+        if len(cleaned_bsub) > 60:
+            raise HTTPException(status_code=400, detail="사이드바 보조 문구는 60자 이하여야 합니다.")
+        updates["brand_subtitle"] = cleaned_bsub
+    if body.brand_login_subtitle is not None:
+        cleaned_lsub = body.brand_login_subtitle.strip()
+        if len(cleaned_lsub) > 100:
+            raise HTTPException(status_code=400, detail="로그인 화면 설명 문구는 100자 이하여야 합니다.")
+        updates["brand_login_subtitle"] = cleaned_lsub
+    if body.brand_icon is not None:
+        try:
+            updates["brand_icon"] = _validate_brand_icon(body.brand_icon)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if body.brand_bot_name is not None:
+        cleaned_bot = body.brand_bot_name.strip()
+        if len(cleaned_bot) > 48:
+            raise HTTPException(status_code=400, detail="봇 발신자 표시명은 48자 이하여야 합니다.")
+        updates["brand_bot_name"] = cleaned_bot
+
+    changed_message_templates = False
+    if body.bot_message_templates is not None:
+        try:
+            save_global_message_templates(body.bot_message_templates)
+            changed_message_templates = True
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     changed_delivery_defaults = False
     if body.channel_delivery_defaults is not None:
@@ -224,6 +384,8 @@ def update_settings(
     changed_keys = list(updates.keys())
     if changed_delivery_defaults:
         changed_keys.append("channel_delivery_defaults")
+    if changed_message_templates:
+        changed_keys.append("bot_message_templates")
     if changed_keys:
         audit_details: dict[str, Any] = {"changed_keys": changed_keys}
         if "auth_enabled" in updates:
@@ -249,6 +411,88 @@ def update_settings(
 @router.get("/ollama/models")
 async def get_ollama_models(base_url: str | None = Query(default=None)) -> dict[str, Any]:
     return await list_ollama_models(base_url=base_url)
+
+
+@router.post("/templates/preview")
+def preview_message_template(body: TemplatePreviewRequest) -> dict[str, Any]:
+    preview_base_url = db.get_public_base_url() or "https://vulnwatch.example.com"
+    if body.kind == "cve":
+        sample_cve = {
+            "cve_id": "CVE-2024-3094",
+            "cvss_score": 10.0,
+            "cvss_severity": "CRITICAL",
+            "source": "NVD API 2.0",
+            "cwe_ids": "CWE-506",
+            "ai_summary": "- 영향: XZ Utils 5.6.0 ~ 5.6.1\n- 원인: 빌드 스크립트 백도어를 통한 sshd 인증 우회 및 원격 코드 실행\n- 조치: 즉시 XZ Utils 5.4.x 등 안전한 버전으로 다운그레이드 또는 패치 적용",
+            "nvd_url": "https://nvd.nist.gov/vuln/detail/CVE-2024-3094",
+            "affected_assets": [
+                {"tag": "v4.0.1-ccvm", "matches": [{"product": "xz", "version": "5.6.0"}]}
+            ],
+            "related_articles": [
+                {
+                    "source_group": "보호나라",
+                    "title": "XZ Utils 백도어 보안 취약점 주의 권고",
+                    "link": "https://knvd.krcert.or.kr/detailSecu.do?id=101",
+                    "published_at": "2026-12-12T09:00:00+09:00",
+                }
+            ],
+        }
+        return {
+            "kind": "cve",
+            "telegram_html": build_telegram_cve_html(
+                sample_cve,
+                public_base_url=preview_base_url,
+                template_override=body.template,
+            ),
+            "discord_payload": build_discord_cve_payload(
+                sample_cve,
+                public_base_url=preview_base_url,
+                template_override=body.template,
+            ),
+            "synology_text": build_synology_cve_text(
+                sample_cve,
+                public_base_url=preview_base_url,
+                template_override=body.template,
+            ),
+        }
+
+    sample_article = {
+        "id": 101,
+        "feed_name": "보호나라 보안공지",
+        "source_group": "보호나라",
+        "title": "OpenSSL 원격 코드 실행 취약점 보안 업데이트 권고",
+        "link": "https://knvd.krcert.or.kr/detailSecu.do?id=101",
+        "raw_summary": "OpenSSL 3.0.x 버전에서 버퍼 오버리드 취약점이 발견되어 긴급 패치를 권고합니다.",
+        "ai_summary": "- 영향: OpenSSL 3.0.0 ~ 3.0.13\n- 원인: SSL/TLS 핸드셰이크 중 메모리 버퍼 오버리드(CRITICAL)\n- 조치: OpenSSL 3.0.14 이상 버전으로 즉시 업데이트",
+        "published_at": "2026-12-12T09:30:00+09:00",
+        "is_urgent": True,
+        "matched_keywords": "긴급, OpenSSL, 원격 코드 실행",
+        "cve_ids": "CVE-2024-5535",
+        "enriched_cves": [
+            {"cve_id": "CVE-2024-5535", "cvss_score": 9.1, "cvss_severity": "CRITICAL"}
+        ],
+        "affected_assets": [
+            {"tag": "v4.0.1-ccvm", "matches": [{"product": "openssl", "version": "3.0.7"}]}
+        ],
+    }
+    return {
+        "kind": "article",
+        "telegram_html": build_telegram_article_html(
+            sample_article,
+            public_base_url=preview_base_url,
+            template_override=body.template,
+        ),
+        "discord_payload": build_discord_article_payload(
+            sample_article,
+            public_base_url=preview_base_url,
+            template_override=body.template,
+        ),
+        "synology_text": build_synology_article_text(
+            sample_article,
+            public_base_url=preview_base_url,
+            template_override=body.template,
+        ),
+    }
 
 
 @router.get("/db/export")
@@ -351,6 +595,7 @@ async def import_database(
         db.init_db()
         db.bump_all_users_token_version()
         invalidate_detected_cves_cache()
+        reset_ai_profile_cooldowns()
 
         # Reload scheduler interval and messenger workers cleanly
         from app.main import reschedule_poll_job
@@ -369,6 +614,7 @@ async def import_database(
                 "asset_profiles": conn.execute("SELECT COUNT(*) FROM asset_profiles").fetchone()[0],
                 "channels": conn.execute("SELECT COUNT(*) FROM channels").fetchone()[0],
                 "cve_cache": conn.execute("SELECT COUNT(*) FROM cve_cache").fetchone()[0],
+                "ai_profiles": conn.execute("SELECT COUNT(*) FROM ai_profiles").fetchone()[0],
             }
         record_audit_log(
             action="database.import",

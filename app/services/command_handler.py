@@ -34,7 +34,7 @@ KNOWN_BOT_COMMANDS = {
 }
 
 
-def _format_article_line(row: dict[str, Any], fmt: str = "plain") -> str:
+def _format_article_line(row: dict[str, Any], fmt: str = "plain", base_url: str = "") -> str:
     prefix = "🚨 " if row.get("is_urgent") else "• "
     assets = db.parse_json_field(row.get("affected_assets_json"), [])
     asset_tags = [a.get("tag") for a in assets if a.get("tag")]
@@ -43,6 +43,12 @@ def _format_article_line(row: dict[str, Any], fmt: str = "plain") -> str:
     title = row.get("title", "")
     link = sanitize_http_url(row.get("link"))
     date_part = (row.get("published_at") or "")[:10]
+    art_id = row.get("id")
+    feed_url = (
+        sanitize_http_url(f"{base_url}/?article={int(art_id)}")
+        if (base_url and art_id is not None and str(art_id).isdigit())
+        else ""
+    )
 
     if fmt == "telegram":
         from app.security import escape_html
@@ -52,13 +58,16 @@ def _format_article_line(row: dict[str, Any], fmt: str = "plain") -> str:
         b = escape_html(asset_badge)
         s = escape_html(src)
         link_part = f"<a href=\"{l}\">{t}</a>" if l else t
-        return f"{prefix}[{s}] {link_part}{b} ({date_part})"
+        feed_part = f" · <a href=\"{escape_html(feed_url)}\">보안피드</a>" if feed_url else ""
+        return f"{prefix}[{s}] {link_part}{b} ({date_part}){feed_part}"
     if fmt == "synology":
         link_part = f"<{link}|{title}>" if link else title
-        return f"{prefix}[{src}] {link_part}{asset_badge} ({date_part})"
+        feed_part = f" · <{feed_url}|보안피드>" if feed_url else ""
+        return f"{prefix}[{src}] {link_part}{asset_badge} ({date_part}){feed_part}"
     # discord / markdown
     link_part = f"[{title}]({link})" if link else title
-    return f"{prefix}**[{src}]** {link_part}{asset_badge} `{date_part}`"
+    feed_part = f" · [보안피드]({feed_url})" if feed_url else ""
+    return f"{prefix}**[{src}]** {link_part}{asset_badge} `{date_part}`{feed_part}"
 
 
 def command_prefix(fmt: str) -> str:
@@ -170,8 +179,12 @@ async def _dispatch_bot_command(raw_text: str, fmt: str = "plain") -> str:
 
 def _help_text(fmt: str) -> str:
     prefix = command_prefix(fmt)
+    branding = db.get_branding()
+    brand_name = branding["brand_name"]
+    raw_icon = branding["brand_icon"]
+    icon = raw_icon if (raw_icon and not raw_icon.startswith("data:")) else "🛡️"
     return (
-        "🛡️ VulnWatch 보안 취약점 봇 명령어 안내\n"
+        f"{icon} {brand_name} 보안 취약점 봇 명령어 안내\n"
         f"• {prefix}latest [개수] — 최신 보호나라·KNVD·KISA 보안 공지 조회 (기본 5건)\n"
         f"• {prefix}urgent — 최근 긴급 보안 공지 조회\n"
         f"• {prefix}search <키워드> — 공지·취약점 키워드 검색\n"
@@ -182,10 +195,11 @@ def _help_text(fmt: str) -> str:
 
 
 def _cmd_latest(limit: int, fmt: str) -> str:
+    base_url = db.get_public_base_url()
     with db.connection() as conn:
         rows = conn.execute(
             """
-            SELECT a.title, a.link, a.published_at, a.is_urgent, a.affected_assets_json,
+            SELECT a.id, a.title, a.link, a.published_at, a.is_urgent, a.affected_assets_json,
                    f.name AS feed_name, f.source_group
             FROM articles a
             JOIN feeds f ON f.id = a.feed_id
@@ -197,15 +211,16 @@ def _cmd_latest(limit: int, fmt: str) -> str:
     if not rows:
         return "아직 수집된 보안 공지가 없습니다. 웹 대시보드에서 RSS 동기화를 실행해 주세요."
     lines = [f"📰 최신 보안 취약점·공지 ({len(rows)}건)"]
-    lines.extend(_format_article_line(dict(r), fmt) for r in rows)
+    lines.extend(_format_article_line(dict(r), fmt, base_url=base_url) for r in rows)
     return "\n".join(lines)
 
 
 def _cmd_urgent(fmt: str) -> str:
+    base_url = db.get_public_base_url()
     with db.connection() as conn:
         rows = conn.execute(
             """
-            SELECT a.title, a.link, a.published_at, a.is_urgent, a.affected_assets_json,
+            SELECT a.id, a.title, a.link, a.published_at, a.is_urgent, a.affected_assets_json,
                    f.name AS feed_name, f.source_group
             FROM articles a
             JOIN feeds f ON f.id = a.feed_id
@@ -217,16 +232,17 @@ def _cmd_urgent(fmt: str) -> str:
     if not rows:
         return "현재 등록된 긴급 보안 공지가 없습니다."
     lines = [f"🚨 최근 긴급 보안 공지 ({len(rows)}건)"]
-    lines.extend(_format_article_line(dict(r), fmt) for r in rows)
+    lines.extend(_format_article_line(dict(r), fmt, base_url=base_url) for r in rows)
     return "\n".join(lines)
 
 
 def _cmd_search(keyword: str, fmt: str) -> str:
+    base_url = db.get_public_base_url()
     like = f"%{keyword}%"
     with db.connection() as conn:
         rows = conn.execute(
             """
-            SELECT a.title, a.link, a.published_at, a.is_urgent, a.affected_assets_json,
+            SELECT a.id, a.title, a.link, a.published_at, a.is_urgent, a.affected_assets_json,
                    f.name AS feed_name, f.source_group
             FROM articles a
             JOIN feeds f ON f.id = a.feed_id
@@ -239,7 +255,7 @@ def _cmd_search(keyword: str, fmt: str) -> str:
     if not rows:
         return f"'{keyword}'에 대한 검색 결과가 없습니다."
     lines = [f"🔎 '{keyword}' 검색 결과 ({len(rows)}건)"]
-    lines.extend(_format_article_line(dict(r), fmt) for r in rows)
+    lines.extend(_format_article_line(dict(r), fmt, base_url=base_url) for r in rows)
     return "\n".join(lines)
 
 
@@ -271,7 +287,7 @@ def _cmd_asset(tag_query: str, fmt: str) -> str:
         exact_tag = profile["tag"]
         rows = conn.execute(
             """
-            SELECT a.title, a.link, a.published_at, a.is_urgent, a.affected_assets_json,
+            SELECT a.id, a.title, a.link, a.published_at, a.is_urgent, a.affected_assets_json,
                    f.name AS feed_name, f.source_group
             FROM articles a
             JOIN feeds f ON f.id = a.feed_id
@@ -287,8 +303,9 @@ def _cmd_asset(tag_query: str, fmt: str) -> str:
         ).fetchall()
     if not rows:
         return f"✅ '{exact_tag}' 자산 태그(패키지 {profile['package_count']}개)에 현재 영향을 주는 수집 공지가 없습니다."
+    base_url = db.get_public_base_url()
     lines = [f"🎯 '{exact_tag}' (패키지 {profile['package_count']}개) 영향 보안 공지 ({len(rows)}건)"]
-    lines.extend(_format_article_line(dict(r), fmt) for r in rows)
+    lines.extend(_format_article_line(dict(r), fmt, base_url=base_url) for r in rows)
     return "\n".join(lines)
 
 
@@ -311,6 +328,7 @@ async def _cmd_cve(raw_cve: str, fmt: str) -> str:
     nvd_url = sanitize_http_url(data.get("nvd_url")) or f"https://nvd.nist.gov/vuln/detail/{cve_id}"
     base_url = db.get_public_base_url()
     deep_url = sanitize_http_url(f"{base_url}/cve/{quote(cve_id, safe='')}") if base_url else ""
+    brand_name = db.get_branding()["brand_name"]
     related = data.get("related_articles") or []
 
     if fmt == "telegram":
@@ -335,7 +353,7 @@ async def _cmd_cve(raw_cve: str, fmt: str) -> str:
         lines.append(f"\n🧠 <b>요약</b>\n{escape_html(summary)}")
         lines.append(f"\n🌐 <a href=\"{escape_html(nvd_url)}\">NVD 영문 원문 보기</a>")
         if deep_url:
-            lines.append(f"📊 <a href=\"{escape_html(deep_url)}\">VulnWatch에서 상세/자산 영향 보기</a>")
+            lines.append(f"📊 <a href=\"{escape_html(deep_url)}\">{escape_html(brand_name)}에서 상세/자산 영향 보기</a>")
         return "\n".join(lines)
 
     if fmt == "synology":
@@ -356,7 +374,7 @@ async def _cmd_cve(raw_cve: str, fmt: str) -> str:
         lines.append(f"\n🧠 요약\n{summary}")
         lines.append(f"\n🌐 NVD 원문: <{nvd_url}|NVD 상세 보기>")
         if deep_url:
-            lines.append(f"📊 <{deep_url}|VulnWatch에서 상세/자산 영향 보기>")
+            lines.append(f"📊 <{deep_url}|{brand_name}에서 상세/자산 영향 보기>")
         return "\n".join(lines)
 
     # discord / plain
@@ -377,7 +395,7 @@ async def _cmd_cve(raw_cve: str, fmt: str) -> str:
     lines.append(f"\n🧠 **요약**\n{summary}")
     lines.append(f"\n🌐 [NVD 영문 원문 보기]({nvd_url})")
     if deep_url:
-        lines.append(f"📊 [VulnWatch에서 상세/자산 영향 보기]({deep_url})")
+        lines.append(f"📊 [{brand_name}에서 상세/자산 영향 보기]({deep_url})")
     return "\n".join(lines)
 
 
@@ -405,8 +423,9 @@ def _cmd_status(fmt: str) -> str:
         asset_profiles = conn.execute("SELECT COUNT(*) AS c FROM asset_profiles WHERE enabled = 1").fetchone()["c"]
         ch_active = conn.execute("SELECT COUNT(*) AS c FROM channels WHERE enabled = 1").fetchone()["c"]
         last_sync = conn.execute("SELECT MAX(last_fetched_at) AS t FROM feeds").fetchone()["t"] or "없음"
+    brand_name = db.get_branding()["brand_name"]
     return (
-        "📊 VulnWatch 시스템 현황\n"
+        f"📊 {brand_name} 시스템 현황\n"
         f"• 활성 RSS 피드: {feed_active}개\n"
         f"• 누적 보안 공지: {art_total}건 (긴급 {urgent_total}건)\n"
         f"• 등록 자산 태그: {asset_profiles}개\n"

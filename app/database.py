@@ -83,6 +83,11 @@ DEFAULT_FEEDS: list[dict[str, Any]] = [
 
 DEFAULT_URGENT_KEYWORDS = "긴급,심각,원격 코드 실행,RCE,제로데이,0-day,치명적,CVE,권고,침해,권한 상승,임의 코드 실행"
 
+DEFAULT_BRAND_NAME = "VulnWatch"
+DEFAULT_BRAND_SUBTITLE = "KISA · 보호나라 · CVE"
+DEFAULT_BRAND_LOGIN_SUBTITLE = "보호나라 · KNVD · KISA 보안 취약점 관제 & 알림 봇"
+DEFAULT_BRAND_ICON = "🛡️"
+
 DEFAULT_OLLAMA_PROMPT = (
     "당신은 한국어 사이버 보안 분석가입니다. 아래 보안 취약점 공지를 실무자가 즉시 파악할 수 있도록 "
     "정확히 3줄의 불릿(-)으로 요약하세요.\n"
@@ -338,6 +343,7 @@ class Database:
                 CREATE TABLE IF NOT EXISTS bot_users (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     platform TEXT NOT NULL,
+                    channel_id INTEGER NOT NULL DEFAULT 0,
                     user_id TEXT NOT NULL,
                     username TEXT NOT NULL DEFAULT '',
                     display_name TEXT NOT NULL DEFAULT '',
@@ -350,7 +356,7 @@ class Database:
                     last_seen_at TEXT NOT NULL,
                     decided_at TEXT NOT NULL DEFAULT '',
                     decided_by TEXT NOT NULL DEFAULT '',
-                    UNIQUE(platform, user_id)
+                    UNIQUE(platform, channel_id, user_id)
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_bot_users_status ON bot_users(status);
@@ -369,6 +375,23 @@ class Database:
                 CREATE INDEX IF NOT EXISTS idx_triage_cve ON cve_asset_triage(cve_id);
                 CREATE INDEX IF NOT EXISTS idx_triage_tag ON cve_asset_triage(asset_tag);
                 CREATE INDEX IF NOT EXISTS idx_triage_status ON cve_asset_triage(status);
+
+                CREATE TABLE IF NOT EXISTS ai_profiles (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    provider TEXT NOT NULL,
+                    base_url TEXT NOT NULL DEFAULT '',
+                    api_key_enc TEXT NOT NULL DEFAULT '',
+                    model TEXT NOT NULL,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    priority INTEGER NOT NULL DEFAULT 100,
+                    last_status TEXT NOT NULL DEFAULT 'idle',
+                    last_error TEXT NOT NULL DEFAULT '',
+                    last_used_at TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_ai_profiles_priority ON ai_profiles(priority ASC, id ASC);
                 """
             )
 
@@ -378,6 +401,54 @@ class Database:
             }
             if "token_version" not in user_cols:
                 conn.execute("ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 1")
+
+            bot_user_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(bot_users)").fetchall()
+            }
+            if bot_user_cols and "channel_id" not in bot_user_cols:
+                conn.execute("DROP TABLE IF EXISTS bot_users_new")
+                conn.execute(
+                    """
+                    CREATE TABLE bot_users_new (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        platform TEXT NOT NULL,
+                        channel_id INTEGER NOT NULL DEFAULT 0,
+                        user_id TEXT NOT NULL,
+                        username TEXT NOT NULL DEFAULT '',
+                        display_name TEXT NOT NULL DEFAULT '',
+                        last_channel_ref TEXT NOT NULL DEFAULT '',
+                        last_command TEXT NOT NULL DEFAULT '',
+                        status TEXT NOT NULL DEFAULT 'pending',
+                        note TEXT NOT NULL DEFAULT '',
+                        attempt_count INTEGER NOT NULL DEFAULT 1,
+                        requested_at TEXT NOT NULL,
+                        last_seen_at TEXT NOT NULL,
+                        decided_at TEXT NOT NULL DEFAULT '',
+                        decided_by TEXT NOT NULL DEFAULT '',
+                        UNIQUE(platform, channel_id, user_id)
+                    )
+                    """
+                )
+                conn.execute(
+                    """
+                    INSERT INTO bot_users_new (
+                        id, platform, channel_id, user_id, username, display_name,
+                        last_channel_ref, last_command, status, note, attempt_count,
+                        requested_at, last_seen_at, decided_at, decided_by
+                    )
+                    SELECT
+                        id, platform, 0, user_id, username, display_name,
+                        last_channel_ref, last_command, status, note, attempt_count,
+                        requested_at, last_seen_at, decided_at, decided_by
+                    FROM bot_users
+                    """
+                )
+                conn.execute("DROP TABLE bot_users")
+                conn.execute("ALTER TABLE bot_users_new RENAME TO bot_users")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_bot_users_status ON bot_users(status)")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_bot_users_platform ON bot_users(platform)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_bot_users_channel ON bot_users(channel_id)")
 
             now = utc_now_iso()
             # Seed default RSS feeds only if feeds table is empty
@@ -411,6 +482,8 @@ class Database:
                 "ollama_model": settings.ollama_model,
                 "ollama_auto_mode": "urgent",  # off | urgent | all
                 "ollama_prompt": DEFAULT_OLLAMA_PROMPT,
+                "ai_summary_enabled": "true",
+                "ai_extract_cve_products": "true",
                 "nvd_api_key": encrypt_secret(settings.nvd_api_key) if settings.nvd_api_key else "",
                 "outbound_blocked_cidrs": settings.outbound_blocked_cidrs,
                 "outbound_allowed_cidrs": settings.outbound_allowed_cidrs,
@@ -423,6 +496,12 @@ class Database:
                 "public_base_url": settings.public_base_url,
                 "log_retention_days_ops": "90",
                 "log_retention_days_security": "365",
+                "brand_name": DEFAULT_BRAND_NAME,
+                "brand_subtitle": DEFAULT_BRAND_SUBTITLE,
+                "brand_login_subtitle": DEFAULT_BRAND_LOGIN_SUBTITLE,
+                "brand_icon": DEFAULT_BRAND_ICON,
+                "brand_bot_name": "",
+                "bot_message_templates": "{}",
                 "channel_delivery_defaults": json.dumps(
                     {
                         "synology": {"send_interval_sec": 2.5, "retry_delay_sec": 3.0, "max_retries": 3},
@@ -467,6 +546,34 @@ class Database:
                         "UPDATE channels SET config_json = ? WHERE id = ?",
                         (json.dumps(cfg, ensure_ascii=False), ch_row["id"]),
                     )
+
+            # Ensure any unencrypted ai_profiles api_key_enc is encrypted, and migrate active legacy Ollama config
+            for ai_row in conn.execute("SELECT id, api_key_enc FROM ai_profiles").fetchall():
+                ak = ai_row["api_key_enc"] or ""
+                if ak and not ak.startswith(SECRET_PREFIX):
+                    conn.execute(
+                        "UPDATE ai_profiles SET api_key_enc = ? WHERE id = ?",
+                        (encrypt_secret(ak), ai_row["id"]),
+                    )
+
+            ai_profile_cnt = conn.execute("SELECT COUNT(*) AS cnt FROM ai_profiles").fetchone()["cnt"]
+            legacy_ollama_on = (
+                conn.execute("SELECT value FROM app_settings WHERE key = 'ollama_enabled'").fetchone()
+            )
+            if ai_profile_cnt == 0 and legacy_ollama_on and (legacy_ollama_on["value"] or "").lower() == "true":
+                ol_url_row = conn.execute("SELECT value FROM app_settings WHERE key = 'ollama_base_url'").fetchone()
+                ol_mod_row = conn.execute("SELECT value FROM app_settings WHERE key = 'ollama_model'").fetchone()
+                ol_url = ((ol_url_row["value"] if ol_url_row else "") or settings.ollama_base_url).strip().rstrip("/")
+                ol_mod = ((ol_mod_row["value"] if ol_mod_row else "") or settings.ollama_model or "llama3.2").strip()
+                conn.execute(
+                    """
+                    INSERT INTO ai_profiles (
+                        name, provider, base_url, api_key_enc, model, enabled, priority,
+                        last_status, last_error, last_used_at, created_at, updated_at
+                    ) VALUES (?, 'ollama', ?, '', ?, 1, 1, 'idle', '', '', ?, ?)
+                    """,
+                    ("기본 Ollama", ol_url, ol_mod, now, now),
+                )
 
             # Seed admin account from env if configured and no user exists yet
             if settings.admin_username and settings.admin_password:
@@ -514,6 +621,31 @@ class Database:
     def get_public_base_url(self) -> str:
         raw = self.get_setting("public_base_url", settings.public_base_url)
         return sanitize_http_url(raw).rstrip("/")
+
+    def get_branding(self) -> dict[str, str]:
+        raw = self.get_all_settings()
+        brand_name = (raw.get("brand_name") or "").strip() or DEFAULT_BRAND_NAME
+        brand_subtitle = (
+            raw["brand_subtitle"].strip()
+            if "brand_subtitle" in raw
+            else DEFAULT_BRAND_SUBTITLE
+        )
+        brand_login_subtitle = (
+            raw["brand_login_subtitle"].strip()
+            if "brand_login_subtitle" in raw
+            else DEFAULT_BRAND_LOGIN_SUBTITLE
+        )
+        brand_icon = (raw.get("brand_icon") or "").strip() or DEFAULT_BRAND_ICON
+        raw_bot_name = (raw.get("brand_bot_name") or "").strip()
+        effective_bot_name = raw_bot_name or f"{brand_name} 보안봇"
+        return {
+            "brand_name": brand_name,
+            "brand_subtitle": brand_subtitle,
+            "brand_login_subtitle": brand_login_subtitle,
+            "brand_icon": brand_icon,
+            "brand_bot_name": raw_bot_name,
+            "effective_bot_name": effective_bot_name,
+        }
 
     def rename_asset_tag_references(
         self,

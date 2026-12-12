@@ -51,13 +51,30 @@ def test_full_auth_lifecycle_and_protection(client):
 
 
 def test_spa_deeplink_routes(client):
-    for path in ("/", "/cve", "/cve/", "/cve/cve-2026-84786", "/assets", "/feeds", "/channels", "/logs", "/settings", "/admin"):
+    for path in (
+        "/",
+        "/cve",
+        "/cve/",
+        "/cve/cve-2026-84786",
+        "/assets",
+        "/feeds",
+        "/channels",
+        "/channels/users",
+        "/channels/delivery",
+        "/logs",
+        "/settings",
+        "/admin",
+        "/admin/policy",
+        "/admin/security",
+        "/admin/maintenance",
+    ):
         resp = client.get(path)
         assert resp.status_code == 200
         assert "VulnWatch" in resp.text
 
     # Unknown /api/* paths must still return 404 JSON, not index.html
     assert client.get("/api/does-not-exist").status_code == 404
+    assert client.get("/unknown-random-page").status_code == 404
 
 
 def test_db_export_and_import_roundtrip(client):

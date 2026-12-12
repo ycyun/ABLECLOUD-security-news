@@ -58,9 +58,11 @@ def run_log_retention_cleanup(
 # ---------- 1. Delivery Logs (Backwards-Compatible /api/logs) ----------
 @router.get("")
 def list_delivery_logs(
+    response: Response,
     status_filter: str = Query(default="", alias="status"),
     platform: str = Query(default=""),
     search: str = Query(default=""),
+    offset: int = Query(default=0, ge=0),
     limit: int = Query(default=100, ge=1, le=500),
 ) -> list[dict[str, Any]]:
     clauses: list[str] = []
@@ -77,10 +79,12 @@ def list_delivery_logs(
         params.extend([like, like, like])
     where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     with db.connection() as conn:
+        total = conn.execute(f"SELECT COUNT(*) AS c FROM delivery_logs {where_sql}", params).fetchone()["c"]
         rows = conn.execute(
-            f"SELECT * FROM delivery_logs {where_sql} ORDER BY id DESC LIMIT ?",
-            [*params, limit],
+            f"SELECT * FROM delivery_logs {where_sql} ORDER BY id DESC LIMIT ? OFFSET ?",
+            [*params, limit, offset],
         ).fetchall()
+    response.headers["X-Total-Count"] = str(total)
     return [dict(r) for r in rows]
 
 
@@ -147,9 +151,11 @@ def clear_delivery_logs(
 # ---------- 2. Sync / Collection Logs ----------
 @router.get("/sync")
 def list_sync_logs(
+    response: Response,
     status_filter: str = Query(default="", alias="status"),
     trigger_type: str = Query(default=""),
     search: str = Query(default=""),
+    offset: int = Query(default=0, ge=0),
     limit: int = Query(default=100, ge=1, le=500),
 ) -> list[dict[str, Any]]:
     clauses: list[str] = []
@@ -166,10 +172,12 @@ def list_sync_logs(
         params.extend([like, like, like, like])
     where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     with db.connection() as conn:
+        total = conn.execute(f"SELECT COUNT(*) AS c FROM sync_logs {where_sql}", params).fetchone()["c"]
         rows = conn.execute(
-            f"SELECT * FROM sync_logs {where_sql} ORDER BY id DESC LIMIT ?",
-            [*params, limit],
+            f"SELECT * FROM sync_logs {where_sql} ORDER BY id DESC LIMIT ? OFFSET ?",
+            [*params, limit, offset],
         ).fetchall()
+    response.headers["X-Total-Count"] = str(total)
     result = []
     for r in rows:
         d = dict(r)
@@ -200,9 +208,11 @@ def clear_sync_logs(
 # ---------- 3. Auth / Login Logs ----------
 @router.get("/auth")
 def list_auth_logs(
+    response: Response,
     status_filter: str = Query(default="", alias="status"),
     event_type: str = Query(default=""),
     search: str = Query(default=""),
+    offset: int = Query(default=0, ge=0),
     limit: int = Query(default=100, ge=1, le=500),
 ) -> list[dict[str, Any]]:
     clauses: list[str] = []
@@ -219,10 +229,12 @@ def list_auth_logs(
         params.extend([like, like, like, like])
     where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     with db.connection() as conn:
+        total = conn.execute(f"SELECT COUNT(*) AS c FROM auth_logs {where_sql}", params).fetchone()["c"]
         rows = conn.execute(
-            f"SELECT * FROM auth_logs {where_sql} ORDER BY id DESC LIMIT ?",
-            [*params, limit],
+            f"SELECT * FROM auth_logs {where_sql} ORDER BY id DESC LIMIT ? OFFSET ?",
+            [*params, limit, offset],
         ).fetchall()
+    response.headers["X-Total-Count"] = str(total)
     return [dict(r) for r in rows]
 
 
@@ -255,10 +267,12 @@ def clear_auth_logs(
 # ---------- 4. Audit Logs ----------
 @router.get("/audit")
 def list_audit_logs(
+    response: Response,
     status_filter: str = Query(default="", alias="status"),
     resource_type: str = Query(default=""),
     action: str = Query(default=""),
     search: str = Query(default=""),
+    offset: int = Query(default=0, ge=0),
     limit: int = Query(default=100, ge=1, le=500),
 ) -> list[dict[str, Any]]:
     clauses: list[str] = []
@@ -280,10 +294,12 @@ def list_audit_logs(
         params.extend([like, like, like, like, like])
     where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     with db.connection() as conn:
+        total = conn.execute(f"SELECT COUNT(*) AS c FROM audit_logs {where_sql}", params).fetchone()["c"]
         rows = conn.execute(
-            f"SELECT * FROM audit_logs {where_sql} ORDER BY id DESC LIMIT ?",
-            [*params, limit],
+            f"SELECT * FROM audit_logs {where_sql} ORDER BY id DESC LIMIT ? OFFSET ?",
+            [*params, limit, offset],
         ).fetchall()
+    response.headers["X-Total-Count"] = str(total)
     result = []
     for r in rows:
         d = dict(r)
@@ -314,9 +330,11 @@ def clear_audit_logs(
 # ---------- 5. Bot Command / Webhook Logs ----------
 @router.get("/bot-commands")
 def list_bot_command_logs(
+    response: Response,
     status_filter: str = Query(default="", alias="status"),
     platform: str = Query(default=""),
     search: str = Query(default=""),
+    offset: int = Query(default=0, ge=0),
     limit: int = Query(default=100, ge=1, le=500),
 ) -> list[dict[str, Any]]:
     clauses: list[str] = []
@@ -335,10 +353,12 @@ def list_bot_command_logs(
         params.extend([like, like, like, like, like])
     where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     with db.connection() as conn:
+        total = conn.execute(f"SELECT COUNT(*) AS c FROM bot_command_logs {where_sql}", params).fetchone()["c"]
         rows = conn.execute(
-            f"SELECT * FROM bot_command_logs {where_sql} ORDER BY id DESC LIMIT ?",
-            [*params, limit],
+            f"SELECT * FROM bot_command_logs {where_sql} ORDER BY id DESC LIMIT ? OFFSET ?",
+            [*params, limit, offset],
         ).fetchall()
+    response.headers["X-Total-Count"] = str(total)
     return [dict(r) for r in rows]
 
 

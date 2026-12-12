@@ -16,6 +16,14 @@ from app.network_policy import safe_async_request
 from app.security import redact_sensitive_urls, sanitize_http_url
 from app.services.asset_matcher import format_asset_impact_report, format_asset_impact_summary
 from app.services.delivery_policy import build_retry_schedule, parse_retry_after_header
+from app.services.message_templates import (
+    render_custom_article_message,
+    render_custom_cve_message,
+    resolve_article_context_deep_url,
+    resolve_article_feed_url,
+    resolve_cve_deep_url,
+    resolve_effective_template,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -66,55 +74,33 @@ def _format_local_pub(iso_str: str | None) -> str:
 
 
 def _resolve_article_deep_url(article: dict[str, Any], public_base_url: str | None = None) -> str:
-    raw_base = db.get_public_base_url() if public_base_url is None else public_base_url
-    base_url = sanitize_http_url(raw_base).rstrip("/")
-    if not base_url:
-        return ""
-
-    first_cve = ""
-    for item in article.get("enriched_cves") or []:
-        if isinstance(item, dict) and item.get("cve_id"):
-            first_cve = str(item["cve_id"]).strip().upper()
-            if first_cve:
-                break
-    if not first_cve and article.get("cve_ids"):
-        for part in str(article.get("cve_ids")).split(","):
-            cand = part.strip().upper()
-            if cand:
-                first_cve = cand
-                break
-    if first_cve:
-        return sanitize_http_url(f"{base_url}/cve/{quote(first_cve, safe='')}")
-
-    first_tag = ""
-    for item in article.get("affected_assets") or []:
-        if isinstance(item, dict) and item.get("tag"):
-            first_tag = str(item["tag"]).strip()
-            if first_tag:
-                break
-    if first_tag:
-        return sanitize_http_url(f"{base_url}/?asset={quote(first_tag, safe='')}")
-
-    return sanitize_http_url(f"{base_url}/")
+    return resolve_article_context_deep_url(article, public_base_url)
 
 
 def _resolve_cve_deep_url(raw_cve_id: str, public_base_url: str | None = None) -> str:
-    raw_base = db.get_public_base_url() if public_base_url is None else public_base_url
-    base_url = sanitize_http_url(raw_base).rstrip("/")
-    if not base_url:
-        return ""
-    cve_clean = (raw_cve_id or "").strip().upper()
-    if not cve_clean:
-        return sanitize_http_url(f"{base_url}/")
-    return sanitize_http_url(f"{base_url}/cve/{quote(cve_clean, safe='')}")
+    return resolve_cve_deep_url(raw_cve_id, public_base_url)
 
 
 def build_synology_article_text(
     article: dict[str, Any],
     *,
     public_base_url: str | None = None,
+    channel: dict[str, Any] | None = None,
+    template_override: str | None = None,
 ) -> str:
     """Format a security advisory for Synology Chat Incoming Webhook."""
+    branding = db.get_branding()
+    brand_name = branding["brand_name"]
+    custom_tpl = resolve_effective_template("article", channel=channel, override_template=template_override)
+    if custom_tpl:
+        return render_custom_article_message(
+            article,
+            custom_tpl,
+            platform="synology",
+            public_base_url=public_base_url,
+            branding=branding,
+        )
+
     urgent = bool(article.get("is_urgent"))
     assets = article.get("affected_assets") or []
     asset_report = format_asset_impact_report(assets)
@@ -150,9 +136,12 @@ def build_synology_article_text(
     lines.append(f"\n📅 {pub}")
     if link:
         lines.append(f"🔗 <{link}|원문 공지 보기>")
+    feed_url = resolve_article_feed_url(article, public_base_url)
     deep_url = _resolve_article_deep_url(article, public_base_url)
-    if deep_url:
-        lines.append(f"📊 <{deep_url}|VulnWatch 대시보드에서 보기>")
+    if feed_url:
+        lines.append(f"📰 <{feed_url}|{brand_name} 보안 피드에서 보기>")
+    if deep_url and deep_url != feed_url:
+        lines.append(f"📊 <{deep_url}|{brand_name} 대시보드에서 보기>")
     return "\n".join(lines)
 
 
@@ -160,7 +149,21 @@ def build_synology_cve_text(
     cve_data: dict[str, Any],
     *,
     public_base_url: str | None = None,
+    channel: dict[str, Any] | None = None,
+    template_override: str | None = None,
 ) -> str:
+    branding = db.get_branding()
+    brand_name = branding["brand_name"]
+    custom_tpl = resolve_effective_template("cve", channel=channel, override_template=template_override)
+    if custom_tpl:
+        return render_custom_cve_message(
+            cve_data,
+            custom_tpl,
+            platform="synology",
+            public_base_url=public_base_url,
+            branding=branding,
+        )
+
     cve_id = cve_data.get("cve_id") or ""
     score = cve_data.get("cvss_score")
     sev = cve_data.get("cvss_severity") or "UNKNOWN"
@@ -192,7 +195,7 @@ def build_synology_cve_text(
     lines.append(f"\n🌐 NVD 원문: <{nvd_url}|NVD 상세 보기>")
     deep_url = _resolve_cve_deep_url(cve_id, public_base_url)
     if deep_url:
-        lines.append(f"📊 <{deep_url}|VulnWatch에서 상세/자산 영향 보기>")
+        lines.append(f"📊 <{deep_url}|{brand_name}에서 상세/자산 영향 보기>")
     return "\n".join(lines)
 
 

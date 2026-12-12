@@ -23,6 +23,7 @@ router = APIRouter(prefix="/api/bot-users", tags=["bot-users"], dependencies=[De
 
 class BotUserCreatePayload(BaseModel):
     platform: str = Field(..., pattern="^(telegram|discord|synology)$")
+    channel_id: int = Field(default=0, ge=0)
     user_id: str = Field(..., min_length=1, max_length=128)
     status: str = Field(default="approved", pattern="^(pending|approved|blocked)$")
     username: str = Field(default="", max_length=120)
@@ -33,12 +34,15 @@ class BotUserCreatePayload(BaseModel):
 class BotUserUpdatePayload(BaseModel):
     status: str | None = Field(default=None, pattern="^(pending|approved|blocked)$")
     note: str | None = Field(default=None, max_length=500)
+    channel_id: int | None = Field(default=None, ge=0)
 
 
 @router.get("")
 def get_bot_users(
     status_filter: str = Query(default="", alias="status"),
     platform: str = Query(default=""),
+    channel_id: int | None = Query(default=None, ge=0),
+    include_global: bool = Query(default=False),
 ) -> dict[str, Any]:
     st = status_filter.strip().lower()
     if st and st not in VALID_STATUSES:
@@ -48,8 +52,13 @@ def get_bot_users(
         raise HTTPException(status_code=400, detail="유효하지 않은 플랫폼 필터입니다.")
 
     return {
-        "items": list_bot_users(status=st, platform=plat),
-        "counts": get_bot_user_counts(),
+        "items": list_bot_users(
+            status=st,
+            platform=plat,
+            channel_id=channel_id,
+            include_global=include_global,
+        ),
+        "counts": get_bot_user_counts(platform=plat, channel_id=channel_id),
     }
 
 
@@ -64,6 +73,7 @@ def create_or_upsert_bot_user(
         item = upsert_bot_user(
             body.platform,
             body.user_id,
+            channel_id=body.channel_id,
             status=body.status,
             username=body.username,
             display_name=body.display_name,
@@ -77,11 +87,12 @@ def create_or_upsert_bot_user(
         action="bot_user.create",
         resource_type="bot_user",
         resource_id=item["id"],
-        resource_name=f"{item['platform']}:{item['user_id']}",
+        resource_name=f"{item['platform']}:ch{item['channel_id']}:{item['user_id']}",
         user_ctx=user_ctx,
         request=request,
         details={
             "platform": item["platform"],
+            "channel_id": item["channel_id"],
             "user_id": item["user_id"],
             "status": item["status"],
         },
@@ -102,6 +113,7 @@ def patch_bot_user(
             bot_user_id,
             status=body.status,
             note=body.note,
+            channel_id=body.channel_id,
             decided_by=actor,
         )
     except ValueError as exc:
@@ -113,12 +125,13 @@ def patch_bot_user(
     record_audit_log(
         action="bot_user.update",
         resource_type="bot_user",
-        resource_id=bot_user_id,
-        resource_name=f"{updated['platform']}:{updated['user_id']}",
+        resource_id=updated["id"],
+        resource_name=f"{updated['platform']}:ch{updated['channel_id']}:{updated['user_id']}",
         user_ctx=user_ctx,
         request=request,
         details={
             "platform": updated["platform"],
+            "channel_id": updated["channel_id"],
             "user_id": updated["user_id"],
             "status": updated["status"],
             "note": updated["note"],

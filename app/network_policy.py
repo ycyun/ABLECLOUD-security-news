@@ -301,7 +301,14 @@ async def safe_async_request(
     cur_params = params
     cur_json = json_body
     cur_data = data
-    _sensitive_redirect_headers = {"authorization", "proxy-authorization", "cookie", "apikey", "x-api-key"}
+    _sensitive_redirect_headers = {
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "apikey",
+        "x-api-key",
+        "x-goog-api-key",
+    }
 
     async def _run_with_client(active_client: httpx.AsyncClient) -> httpx.Response:
         nonlocal current_url, cur_method, cur_headers, cur_params, cur_json, cur_data
