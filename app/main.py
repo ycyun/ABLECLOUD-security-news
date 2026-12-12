@@ -21,6 +21,7 @@ from app.network_policy import (
     is_trusted_proxy_peer,
 )
 from app.routers import (
+    ai_profiles,
     articles,
     assets,
     auth,
@@ -149,7 +150,22 @@ _CSP_HEADER = (
     "form-action 'self'"
 )
 _CSRF_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
-_SPA_ROUTES = {"setup", "login", "cve", "assets", "feeds", "channels", "logs", "admin", "settings"}
+_SPA_ROUTES = {
+    "setup",
+    "login",
+    "cve",
+    "assets",
+    "feeds",
+    "channels",
+    "channels/users",
+    "channels/delivery",
+    "logs",
+    "admin",
+    "admin/policy",
+    "admin/security",
+    "admin/maintenance",
+    "settings",
+}
 
 
 @app.middleware("http")
@@ -227,6 +243,7 @@ app.include_router(triage.router)
 app.include_router(channels.router)
 app.include_router(bot_users.router)
 app.include_router(logs.router)
+app.include_router(ai_profiles.router)
 app.include_router(settings_router.router)
 app.include_router(webhooks.router)
 

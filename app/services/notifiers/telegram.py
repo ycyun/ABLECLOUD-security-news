@@ -19,6 +19,14 @@ from app.services.asset_matcher import format_asset_impact_report, format_asset_
 from app.services.bot_access import check_or_register_bot_user
 from app.services.command_handler import extract_bot_command_name, handle_bot_command
 from app.services.delivery_policy import build_retry_schedule, parse_retry_after_header
+from app.services.message_templates import (
+    render_custom_article_message,
+    render_custom_cve_message,
+    resolve_article_context_deep_url,
+    resolve_article_feed_url,
+    resolve_cve_deep_url,
+    resolve_effective_template,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -101,47 +109,11 @@ def truncate_telegram_html(html_text: str, max_len: int = TELEGRAM_MAX_MESSAGE_L
 
 
 def _resolve_article_deep_url(article: dict[str, Any], public_base_url: str | None = None) -> str:
-    raw_base = db.get_public_base_url() if public_base_url is None else public_base_url
-    base_url = sanitize_http_url(raw_base).rstrip("/")
-    if not base_url:
-        return ""
-
-    first_cve = ""
-    for item in article.get("enriched_cves") or []:
-        if isinstance(item, dict) and item.get("cve_id"):
-            first_cve = str(item["cve_id"]).strip().upper()
-            if first_cve:
-                break
-    if not first_cve and article.get("cve_ids"):
-        for part in str(article.get("cve_ids")).split(","):
-            cand = part.strip().upper()
-            if cand:
-                first_cve = cand
-                break
-    if first_cve:
-        return sanitize_http_url(f"{base_url}/cve/{quote(first_cve, safe='')}")
-
-    first_tag = ""
-    for item in article.get("affected_assets") or []:
-        if isinstance(item, dict) and item.get("tag"):
-            first_tag = str(item["tag"]).strip()
-            if first_tag:
-                break
-    if first_tag:
-        return sanitize_http_url(f"{base_url}/?asset={quote(first_tag, safe='')}")
-
-    return sanitize_http_url(f"{base_url}/")
+    return resolve_article_context_deep_url(article, public_base_url)
 
 
 def _resolve_cve_deep_url(raw_cve_id: str, public_base_url: str | None = None) -> str:
-    raw_base = db.get_public_base_url() if public_base_url is None else public_base_url
-    base_url = sanitize_http_url(raw_base).rstrip("/")
-    if not base_url:
-        return ""
-    cve_clean = (raw_cve_id or "").strip().upper()
-    if not cve_clean:
-        return sanitize_http_url(f"{base_url}/")
-    return sanitize_http_url(f"{base_url}/cve/{quote(cve_clean, safe='')}")
+    return resolve_cve_deep_url(raw_cve_id, public_base_url)
 
 
 def _get_bot_lock(bot_key: str) -> asyncio.Lock:
@@ -174,8 +146,23 @@ def build_telegram_article_html(
     article: dict[str, Any],
     *,
     public_base_url: str | None = None,
+    channel: dict[str, Any] | None = None,
+    template_override: str | None = None,
 ) -> str:
     """Format a security advisory as safe Telegram HTML."""
+    branding = db.get_branding()
+    brand_name = branding["brand_name"]
+    custom_tpl = resolve_effective_template("article", channel=channel, override_template=template_override)
+    if custom_tpl:
+        rendered = render_custom_article_message(
+            article,
+            custom_tpl,
+            platform="telegram",
+            public_base_url=public_base_url,
+            branding=branding,
+        )
+        return truncate_telegram_html(rendered, TELEGRAM_MAX_MESSAGE_LEN)
+
     urgent = bool(article.get("is_urgent"))
     assets = article.get("affected_assets") or []
     asset_report = format_asset_impact_report(assets)
@@ -185,6 +172,7 @@ def build_telegram_article_html(
     title = escape_html(article.get("title") or "")
     link = escape_html(sanitize_http_url(article.get("link")))
     pub = escape_html((article.get("published_at") or "")[:16].replace("T", " "))
+    feed_url = resolve_article_feed_url(article, public_base_url)
     deep_url = _resolve_article_deep_url(article, public_base_url)
 
     header_line = f"{header_icon} <b>[{src}] {title}</b>"
@@ -194,8 +182,10 @@ def build_telegram_article_html(
     footer_lines = [f"\n📅 {pub}"]
     if link:
         footer_lines.append(f"🔗 <a href=\"{link}\">국내 공지 원문 보기</a>")
-    if deep_url:
-        footer_lines.append(f"📊 <a href=\"{escape_html(deep_url)}\">VulnWatch 대시보드에서 보기</a>")
+    if feed_url:
+        footer_lines.append(f"📰 <a href=\"{escape_html(feed_url)}\">{escape_html(brand_name)} 보안 피드에서 보기</a>")
+    if deep_url and deep_url != feed_url:
+        footer_lines.append(f"📊 <a href=\"{escape_html(deep_url)}\">{escape_html(brand_name)} 대시보드에서 보기</a>")
 
     fixed_len = len(header_line) + len(cve_line) + sum(len(fl) + 1 for fl in footer_lines)
     section_overhead = (45 if asset_report else 0) + 25
@@ -230,7 +220,22 @@ def build_telegram_cve_html(
     cve_data: dict[str, Any],
     *,
     public_base_url: str | None = None,
+    channel: dict[str, Any] | None = None,
+    template_override: str | None = None,
 ) -> str:
+    branding = db.get_branding()
+    brand_name = branding["brand_name"]
+    custom_tpl = resolve_effective_template("cve", channel=channel, override_template=template_override)
+    if custom_tpl:
+        rendered = render_custom_cve_message(
+            cve_data,
+            custom_tpl,
+            platform="telegram",
+            public_base_url=public_base_url,
+            branding=branding,
+        )
+        return truncate_telegram_html(rendered, TELEGRAM_MAX_MESSAGE_LEN)
+
     raw_cve_id = str(cve_data.get("cve_id") or "").strip()
     cve_id = escape_html(raw_cve_id)
     score = cve_data.get("cvss_score")
@@ -259,7 +264,7 @@ def build_telegram_cve_html(
 
     footer_lines = [f"\n🌐 <a href=\"{nvd_url}\">NVD 영문 원문 보기</a>"]
     if deep_url:
-        footer_lines.append(f"📊 <a href=\"{escape_html(deep_url)}\">VulnWatch에서 상세/자산 영향 보기</a>")
+        footer_lines.append(f"📊 <a href=\"{escape_html(deep_url)}\">{escape_html(brand_name)}에서 상세/자산 영향 보기</a>")
 
     fixed_len = (
         len(header_line)
@@ -387,7 +392,41 @@ async def send_telegram_message(
                     raise RuntimeError(f"Telegram 전송 실패 (chat_id={cid}): {desc}")
 
 
-async def process_telegram_update(upd: dict[str, Any], client: Any, base_url: str) -> None:
+def _resolve_telegram_channel_id(token: str, chat_id: Any) -> int:
+    """Resolve the VulnWatch channel_id matching a Telegram bot_token and incoming chat_id."""
+    clean_tok = (token or "").strip()
+    if not clean_tok:
+        return 0
+    chat_str = str(chat_id or "").strip()
+    matched_ids: list[int] = []
+    with db.connection() as conn:
+        rows = conn.execute(
+            "SELECT id, config_json FROM channels WHERE platform = 'telegram' AND enabled = 1 ORDER BY id ASC"
+        ).fetchall()
+    for row in rows:
+        cfg = db.parse_json_field(row["config_json"], {})
+        row_tok = decrypt_secret_safe(cfg.get("bot_token")).strip()
+        if row_tok != clean_tok:
+            continue
+        cid_int = int(row["id"])
+        matched_ids.append(cid_int)
+        configured_chats = {
+            c.strip() for c in str(cfg.get("chat_id") or "").replace("\n", ",").split(",") if c.strip()
+        }
+        if chat_str and chat_str in configured_chats:
+            return cid_int
+    if len(matched_ids) == 1:
+        return matched_ids[0]
+    return 0
+
+
+async def process_telegram_update(
+    upd: dict[str, Any],
+    client: Any,
+    base_url: str,
+    *,
+    channel_id: int = 0,
+) -> None:
     """Process a single Telegram update enforcing bot_users whitelist before command execution."""
     msg = upd.get("message") or {}
     text = (msg.get("text") or "").strip()
@@ -414,6 +453,7 @@ async def process_telegram_update(upd: dict[str, Any], client: Any, base_url: st
         display_name=display_name,
         channel_ref=str(chat_id),
         command=cmd_name,
+        channel_id=channel_id,
     )
     if not allowed:
         record_bot_command_log(
@@ -544,7 +584,14 @@ class TelegramPollingManager:
                             continue
                         for upd in payload.get("result", []):
                             offset = max(offset, int(upd.get("update_id", 0)) + 1)
-                            await process_telegram_update(upd, client, base_url)
+                            incoming_chat = ((upd.get("message") or {}).get("chat") or {}).get("id")
+                            resolved_ch_id = _resolve_telegram_channel_id(token, incoming_chat)
+                            await process_telegram_update(
+                                upd,
+                                client,
+                                base_url,
+                                channel_id=resolved_ch_id,
+                            )
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:

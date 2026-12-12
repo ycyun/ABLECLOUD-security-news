@@ -24,18 +24,18 @@ def reset_webhook_rate_limit(key: str | None = None) -> None:
     _WEBHOOK_RATE_LIMITER.reset(key)
 
 
-def _get_registered_synology_channels() -> list[tuple[str, str]]:
-    """Return list of (channel_name, outgoing_token) for enabled Synology Chat channels."""
-    items: list[tuple[str, str]] = []
+def _get_registered_synology_channels() -> list[tuple[int, str, str]]:
+    """Return list of (channel_id, channel_name, outgoing_token) for enabled Synology Chat channels."""
+    items: list[tuple[int, str, str]] = []
     with db.connection() as conn:
         rows = conn.execute(
-            "SELECT name, config_json FROM channels WHERE platform = 'synology' AND enabled = 1"
+            "SELECT id, name, config_json FROM channels WHERE platform = 'synology' AND enabled = 1"
         ).fetchall()
     for row in rows:
         cfg = db.parse_json_field(row["config_json"], {})
         tok = decrypt_secret_safe(cfg.get("outgoing_token")).strip()
         if tok:
-            items.append((row["name"] or "synology", tok))
+            items.append((int(row["id"]), row["name"] or "synology", tok))
     return items
 
 
@@ -104,10 +104,12 @@ async def synology_outgoing_webhook(request: Request) -> dict[str, Any]:
             detail="활성화된 Synology Chat Outgoing Webhook 토큰이 설정되어 있지 않습니다.",
         )
 
+    matched_channel_id = 0
     matched_channel_name = ""
     incoming_token_bytes = incoming_token.encode("utf-8")
-    for ch_name, expected_tok in registered:
+    for ch_id, ch_name, expected_tok in registered:
         if hmac.compare_digest(incoming_token_bytes, expected_tok.encode("utf-8")):
+            matched_channel_id = ch_id
             matched_channel_name = ch_name
             break
 
@@ -155,6 +157,7 @@ async def synology_outgoing_webhook(request: Request) -> dict[str, Any]:
         display_name=display_name,
         channel_ref=channel_ref,
         command=cmd_name,
+        channel_id=matched_channel_id,
     )
     if not allowed:
         record_bot_command_log(

@@ -203,6 +203,23 @@ def list_articles(
     }
 
 
+@router.get("/articles/{article_id}")
+def get_single_article(article_id: int) -> dict[str, Any]:
+    with db.connection() as conn:
+        row = conn.execute(
+            """
+            SELECT a.*, f.name AS feed_name, f.source_group
+            FROM articles a
+            JOIN feeds f ON f.id = a.feed_id
+            WHERE a.id = ?
+            """,
+            (article_id,),
+        ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="해당 보안 공지를 찾을 수 없습니다.")
+    return _hydrate_article(row)
+
+
 @router.post("/articles/{article_id}/summarize")
 async def summarize_single_article(
     article_id: int,

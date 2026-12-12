@@ -15,9 +15,10 @@
   - **Telegram**: Bot API 푸시 + Long-Polling 양방향 명령어 (`/latest`, `/urgent`, `/search`, `/cve`, `/asset`, `/status`, `/help`)
   - **Discord**: Webhook Embed 푸시 + 선택적 Discord Bot 양방향 명령어 (`!latest`, `!cve`, `!asset` 등)
   - **Synology Chat**: Incoming Webhook 푸시(자체 서명 SSL 무시 지원) + Outgoing Webhook 양방향 명령어 (`!latest`, `!urgent`, `!search`, `!cve`, `!asset`, `!status`, `!help`, 콜백 `/api/webhooks/synology`)
-- **통합 로그 센터 (`/logs`)**: 알림 발송 이력, RSS 동기화·수집 로그, 로그인·인증 로그, 감사(Audit) 로그, 봇 명령어·웹훅 수신 로그 조회·필터·검색 및 CSV/JSON 내보내기.
-- **Ollama AI 3줄 요약**: 로컬 Ollama 연동(연결 불가 시 원문 구조화 요약으로 자동 폴백).
-- **관리자 메뉴 (`/admin`) & DB 백업·복원**: scrypt 비밀번호 해싱 + HMAC 서명 `HttpOnly` 세션 쿠키, SQLite WAL-안전 `.db` 백업 내보내기 및 무결성 검증 복원.
+- **통합 로그 센터 (`/logs`)**: 알림 발송 이력, RSS 동기화·수집 로그, 로그인·인증 로그, 감사(Audit) 로그, 봇 명령어·웹훅 수신 로그 조회·필터·검색·페이지네이션 및 CSV/JSON 내보내기.
+- **멀티 프로바이더 AI 요약 & 우선순위 자동 페일오버**: OpenAI API, Google AI(Gemini), OpenAI Compatible(`mlx-serve`, vLLM, OpenRouter, Groq, DeepSeek, LM Studio 등), 로컬 Ollama 프로필을 복수 등록·우선순위 지정 가능(429/장애 시 60초 자동 쿨다운 후 다음 순위로 즉시 페일오버, 전체 실패 시 구조화 요약 자동 폴백).
+- **봇 메시지 템플릿 · 보안 피드 직행 딥링크 · 채널별 명령어 권한 · 통합 브랜딩**: 변수 치환형 전역/채널별 메시지 템플릿과 실시간 미리보기, `/?article={ID}` 보안 피드 직행 링크, 채널별 봇 화이트리스트 ON/OFF 및 사용자 승인, 서비스 이름·로고·봇 표시명 커스터마이징 지원.
+- **계층형 관리자 메뉴 (`/admin/*`) & DB 백업·복원**: scrypt 비밀번호 해싱 + HMAC 서명 `HttpOnly` 세션 쿠키, SQLite WAL-안전 `.db` 백업 내보내기 및 무결성 검증 복원.
 
 ---
 

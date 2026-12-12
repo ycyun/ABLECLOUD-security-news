@@ -10,6 +10,7 @@ from app.database import db, utc_now_iso
 from app.network_policy import validate_outbound_url
 from app.security import decrypt_secret_safe, encrypt_secret, is_masked_placeholder, mask_secret, require_auth
 from app.services.activity_logger import record_audit_log
+from app.services.bot_access import VALID_WHITELIST_MODES, normalize_whitelist_mode
 from app.services.delivery_policy import (
     DELIVERY_OVERRIDE_KEYS,
     extract_channel_delivery_override,
@@ -45,11 +46,28 @@ class ChannelDeliveryPolicyPayload(BaseModel):
     max_retries: int | None = None
 
 
+class ChannelBotPolicyPayload(BaseModel):
+    bot_whitelist_mode: str = Field(..., pattern="^(inherit|enabled|disabled)$")
+
+
 def _sanitize_channel_for_ui(
     ch: dict[str, Any],
     platform_defaults: dict[str, dict[str, float | int]] | None = None,
+    global_whitelist_enabled: bool | None = None,
 ) -> dict[str, Any]:
     cfg = dict(ch.get("config") or {})
+    if global_whitelist_enabled is None:
+        raw_wl = db.get_setting("bot_whitelist_enabled", "true").strip().lower()
+        global_whitelist_enabled = raw_wl not in {"false", "0", "off", "no"}
+
+    wl_mode = normalize_whitelist_mode(cfg.get("bot_whitelist_mode"))
+    if wl_mode == "enabled":
+        eff_wl = True
+    elif wl_mode == "disabled":
+        eff_wl = False
+    else:
+        eff_wl = bool(global_whitelist_enabled)
+
     masked_cfg: dict[str, Any] = {}
     for k, v in cfg.items():
         if k in SECRET_CONFIG_KEYS and isinstance(v, str) and v.strip():
@@ -61,12 +79,17 @@ def _sanitize_channel_for_ui(
                 masked_cfg[k] = ""
         else:
             masked_cfg[k] = v
+    masked_cfg["bot_whitelist_mode"] = wl_mode
     return {
         "id": ch["id"],
         "platform": ch["platform"],
         "name": ch["name"],
         "enabled": ch["enabled"],
         "config": masked_cfg,
+        "bot_whitelist_mode": wl_mode,
+        "effective_bot_whitelist_enabled": eff_wl,
+        "custom_article_template": str(cfg.get("custom_article_template") or ""),
+        "custom_cve_template": str(cfg.get("custom_cve_template") or ""),
         "delivery_policy": extract_channel_delivery_override(cfg),
         "effective_delivery_policy": resolve_channel_delivery_policy(ch, platform_defaults=platform_defaults),
         "include_keywords": ch.get("include_keywords", ""),
@@ -90,6 +113,22 @@ def _merge_config(existing_cfg: dict[str, Any], incoming_cfg: dict[str, Any], pl
                 merged.pop(k, None)
             else:
                 merged[k] = normalized
+            continue
+        if k == "bot_whitelist_mode":
+            mode = normalize_whitelist_mode(v)
+            if mode == "inherit":
+                merged.pop("bot_whitelist_mode", None)
+            else:
+                merged["bot_whitelist_mode"] = mode
+            continue
+        if k in {"custom_article_template", "custom_cve_template"}:
+            tpl_str = str(v or "").strip()
+            if len(tpl_str) > 4000:
+                raise ValueError("채널 메시지 템플릿은 4000자 이하여야 합니다.")
+            if tpl_str:
+                merged[k] = tpl_str
+            else:
+                merged.pop(k, None)
             continue
         if k in SECRET_CONFIG_KEYS:
             if isinstance(v, str) and (not v.strip() or is_masked_placeholder(v)):
@@ -122,8 +161,14 @@ async def _reload_workers() -> None:
 @router.get("/channels")
 def list_channels() -> list[dict[str, Any]]:
     platform_defaults = get_platform_delivery_defaults()
+    raw_wl = db.get_setting("bot_whitelist_enabled", "true").strip().lower()
+    global_wl = raw_wl not in {"false", "0", "off", "no"}
     return [
-        _sanitize_channel_for_ui(c, platform_defaults=platform_defaults)
+        _sanitize_channel_for_ui(
+            c,
+            platform_defaults=platform_defaults,
+            global_whitelist_enabled=global_wl,
+        )
         for c in get_all_channels(enabled_only=False)
     ]
 
@@ -277,6 +322,43 @@ def update_channel_delivery_policy(
         user_ctx=user_ctx,
         request=request,
         details={"platform": updated["platform"], "override": extract_channel_delivery_override(cfg)},
+    )
+    return _sanitize_channel_for_ui(updated)
+
+
+@router.patch("/channels/{channel_id}/bot-policy")
+def update_channel_bot_policy(
+    channel_id: int,
+    body: ChannelBotPolicyPayload,
+    request: Request,
+    user_ctx: dict[str, Any] = Depends(require_auth),
+) -> dict[str, Any]:
+    existing = get_channel_by_id(channel_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail="채널을 찾을 수 없습니다.")
+
+    mode = normalize_whitelist_mode(body.bot_whitelist_mode)
+    if mode not in VALID_WHITELIST_MODES:
+        raise HTTPException(status_code=400, detail="유효하지 않은 봇 화이트리스트 모드입니다.")
+
+    cfg = _merge_config(existing["config"], {"bot_whitelist_mode": mode}, existing["platform"])
+    now = utc_now_iso()
+    with db.connection() as conn:
+        conn.execute(
+            "UPDATE channels SET config_json = ?, updated_at = ? WHERE id = ?",
+            (json.dumps(_encrypt_channel_config_secrets(cfg), ensure_ascii=False), now, channel_id),
+        )
+
+    updated = get_channel_by_id(channel_id)
+    assert updated is not None
+    record_audit_log(
+        action="channel.bot_policy",
+        resource_type="channel",
+        resource_id=channel_id,
+        resource_name=updated["name"],
+        user_ctx=user_ctx,
+        request=request,
+        details={"platform": updated["platform"], "bot_whitelist_mode": mode},
     )
     return _sanitize_channel_for_ui(updated)
 

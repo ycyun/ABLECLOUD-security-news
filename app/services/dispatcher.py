@@ -96,7 +96,7 @@ async def send_article_to_channel(article: dict[str, Any], channel: dict[str, An
     public_base_url = db.get_public_base_url()
     try:
         if platform == "telegram":
-            html_msg = build_telegram_article_html(article, public_base_url=public_base_url)
+            html_msg = build_telegram_article_html(article, public_base_url=public_base_url, channel=channel)
             await send_telegram_message(
                 cfg.get("bot_token", ""),
                 cfg.get("chat_id", ""),
@@ -106,7 +106,7 @@ async def send_article_to_channel(article: dict[str, Any], channel: dict[str, An
                 max_retries=policy["max_retries"],
             )
         elif platform == "discord":
-            payload = build_discord_article_payload(article, public_base_url=public_base_url)
+            payload = build_discord_article_payload(article, public_base_url=public_base_url, channel=channel)
             await send_discord_webhook(
                 cfg.get("webhook_url", ""),
                 payload,
@@ -115,7 +115,7 @@ async def send_article_to_channel(article: dict[str, Any], channel: dict[str, An
                 max_retries=policy["max_retries"],
             )
         elif platform == "synology":
-            text = build_synology_article_text(article, public_base_url=public_base_url)
+            text = build_synology_article_text(article, public_base_url=public_base_url, channel=channel)
             verify_ssl = bool(cfg.get("verify_ssl", False))
             await send_synology_webhook(
                 cfg.get("webhook_url", ""),
@@ -193,7 +193,7 @@ async def dispatch_cve_report(cve_data: dict[str, Any], channel_ids: list[int] |
                 await send_telegram_message(
                     cfg.get("bot_token", ""),
                     cfg.get("chat_id", ""),
-                    build_telegram_cve_html(cve_data, public_base_url=public_base_url),
+                    build_telegram_cve_html(cve_data, public_base_url=public_base_url, channel=ch),
                     send_interval_sec=policy["send_interval_sec"],
                     retry_delay_sec=policy["retry_delay_sec"],
                     max_retries=policy["max_retries"],
@@ -201,7 +201,7 @@ async def dispatch_cve_report(cve_data: dict[str, Any], channel_ids: list[int] |
             elif platform == "discord":
                 await send_discord_webhook(
                     cfg.get("webhook_url", ""),
-                    build_discord_cve_payload(cve_data, public_base_url=public_base_url),
+                    build_discord_cve_payload(cve_data, public_base_url=public_base_url, channel=ch),
                     send_interval_sec=policy["send_interval_sec"],
                     retry_delay_sec=policy["retry_delay_sec"],
                     max_retries=policy["max_retries"],
@@ -209,7 +209,7 @@ async def dispatch_cve_report(cve_data: dict[str, Any], channel_ids: list[int] |
             elif platform == "synology":
                 await send_synology_webhook(
                     cfg.get("webhook_url", ""),
-                    build_synology_cve_text(cve_data, public_base_url=public_base_url),
+                    build_synology_cve_text(cve_data, public_base_url=public_base_url, channel=ch),
                     verify_ssl=bool(cfg.get("verify_ssl", False)),
                     send_interval_sec=policy["send_interval_sec"],
                     retry_delay_sec=policy["retry_delay_sec"],
@@ -240,13 +240,14 @@ async def send_test_notification(channel_id: int) -> dict[str, Any]:
     if not channel:
         raise KeyError("채널을 찾을 수 없습니다.")
 
+    brand_name = db.get_branding()["brand_name"]
     sample_article = {
         "id": None,
-        "feed_name": "VulnWatch 테스트",
+        "feed_name": f"{brand_name} 테스트",
         "source_group": "시스템 테스트",
         "title": "[테스트] 보호나라 · KISA 보안 취약점 알림 봇 연동 확인",
         "link": "https://knvd.krcert.or.kr/",
-        "raw_summary": "이 메시지가 보인다면 VulnWatch 알림 채널 연동이 정상적으로 완료된 것입니다.",
+        "raw_summary": f"이 메시지가 보인다면 {brand_name} 알림 채널 연동이 정상적으로 완료된 것입니다.",
         "ai_summary": "- 연동 상태: 정상 연결 확인 완료\n- 지원 기능: 보호나라·KNVD·KISA 실시간 알림, CVE 요약, rpm -qa 자산 영향 분석\n- 명령어: /latest, /search, /cve, /asset, /status",
         "published_at": utc_now_iso(),
         "is_urgent": False,
