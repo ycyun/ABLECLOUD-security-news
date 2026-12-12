@@ -18,7 +18,11 @@ from app.security import sanitize_http_url, strip_html
 from app.services.activity_logger import record_sync_log
 from app.services.asset_matcher import match_text_against_assets, merge_asset_impacts
 from app.services.cve_service import extract_cve_ids, lookup_and_summarize_cve
-from app.services.filter_service import detect_urgent_keywords
+from app.services.filter_service import (
+    detect_urgent_keywords,
+    evaluate_article_urgency,
+    is_high_or_critical_cve,
+)
 from app.services.summarizer import summarize_article
 
 logger = logging.getLogger(__name__)
@@ -194,7 +198,7 @@ async def _enrich_article_cves(art: dict[str, Any], max_cves: int = 5) -> list[d
     enriched_cves: list[dict[str, Any]] = []
     cve_impact_lists: list[list[dict[str, Any]]] = []
     any_structured_cpe = False
-    elevated_urgent = bool(art.get("is_urgent"))
+    has_high_cvss = False
 
     for cid in cve_list[:max_cves]:
         try:
@@ -204,10 +208,8 @@ async def _enrich_article_cves(art: dict[str, Any], max_cves: int = 5) -> list[d
                 any_structured_cpe = True
             if cve_data.get("affected_assets"):
                 cve_impact_lists.append(cve_data["affected_assets"])
-            sev = (cve_data.get("cvss_severity") or "").upper()
-            score = cve_data.get("cvss_score")
-            if sev in {"CRITICAL", "HIGH"} or (isinstance(score, (int, float)) and score >= 7.0):
-                elevated_urgent = True
+            if is_high_or_critical_cve(cve_data):
+                has_high_cvss = True
         except Exception as exc:
             logger.warning("Auto CVE enrich failed for %s: %s", cid, exc)
 
@@ -221,8 +223,25 @@ async def _enrich_article_cves(art: dict[str, Any], max_cves: int = 5) -> list[d
     else:
         final_assets = _merge_asset_impacts([*cve_impact_lists, art.get("affected_assets") or []])
 
+    urgent_kw_csv = db.get_setting("urgent_keywords", DEFAULT_URGENT_KEYWORDS)
+    require_asset_match = db.get_setting("urgent_require_asset_match", "true").lower() == "true"
+    if "matched_keywords" in art and art.get("matched_keywords") is not None:
+        has_urgent_kw = bool(str(art.get("matched_keywords") or "").strip())
+    else:
+        has_urgent_kw, matched_kws = detect_urgent_keywords(
+            art.get("title") or "", art.get("raw_summary") or "", urgent_kw_csv
+        )
+        art["matched_keywords"] = ", ".join(matched_kws)
+
+    final_urgent = evaluate_article_urgency(
+        has_urgent_keyword=has_urgent_kw,
+        has_high_cvss=has_high_cvss,
+        affected_assets=final_assets,
+        require_asset_match=require_asset_match,
+    )
+
     art["affected_assets"] = final_assets
-    art["is_urgent"] = elevated_urgent
+    art["is_urgent"] = final_urgent
     art["enriched_cves"] = enriched_cves
 
     # If article doesn't have an AI summary yet and a single CVE has one, reuse it cleanly
@@ -238,7 +257,7 @@ async def _enrich_article_cves(art: dict[str, Any], max_cves: int = 5) -> list[d
             """,
             (
                 json.dumps(final_assets, ensure_ascii=False),
-                1 if elevated_urgent else 0,
+                1 if final_urgent else 0,
                 art.get("ai_summary") or "",
                 art["id"],
             ),
@@ -259,6 +278,7 @@ async def ingest_feed_entries(
     was_initialized = bool(feed.get("initialized"))
     skip_initial = db.get_setting("skip_initial_sync_notifications", "true").lower() == "true"
     urgent_kw_csv = db.get_setting("urgent_keywords", DEFAULT_URGENT_KEYWORDS)
+    urgent_require_asset = db.get_setting("urgent_require_asset_match", "true").lower() == "true"
     ollama_auto_mode = db.get_setting("ollama_auto_mode", "urgent").lower()
     auto_cve_enrich = db.get_setting("auto_cve_enrich", "true").lower() == "true"
     auto_cve_max = max(1, min(20, int(db.get_setting("auto_cve_max_per_article", "5") or "5")))
@@ -273,9 +293,15 @@ async def ingest_feed_entries(
         published_at = item["published_at"]
         guid_hash = _make_guid_hash(feed_id, item["entry"], title, link)
 
-        is_urgent, matched_kws = detect_urgent_keywords(title, raw_summary, urgent_kw_csv)
+        has_urgent_kw, matched_kws = detect_urgent_keywords(title, raw_summary, urgent_kw_csv)
         cve_ids = extract_cve_ids(f"{title}\n{raw_summary}\n{link}")
         affected_assets = match_text_against_assets(f"{title}\n{raw_summary}")
+        is_urgent = evaluate_article_urgency(
+            has_urgent_keyword=has_urgent_kw,
+            has_high_cvss=False,
+            affected_assets=affected_assets,
+            require_asset_match=urgent_require_asset,
+        )
 
         with db.connection() as conn:
             exists = conn.execute("SELECT id FROM articles WHERE guid_hash = ?", (guid_hash,)).fetchone()

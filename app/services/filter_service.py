@@ -21,6 +21,28 @@ def detect_urgent_keywords(title: str, summary: str, urgent_keywords_csv: str) -
     return (len(matched) > 0, matched)
 
 
+def is_high_or_critical_cve(cve_data: dict[str, Any]) -> bool:
+    """Return True if a CVE has CRITICAL/HIGH severity or CVSS score >= 7.0."""
+    sev = (cve_data.get("cvss_severity") or "").strip().upper()
+    score = cve_data.get("cvss_score")
+    return sev in {"CRITICAL", "HIGH"} or (isinstance(score, (int, float)) and score >= 7.0)
+
+
+def evaluate_article_urgency(
+    *,
+    has_urgent_keyword: bool,
+    has_high_cvss: bool = False,
+    affected_assets: list[dict[str, Any]] | None = None,
+    require_asset_match: bool = True,
+) -> bool:
+    """Evaluate final urgency flag combining keyword/CVSS signals with optional asset-impact requirement."""
+    if not (has_urgent_keyword or has_high_cvss):
+        return False
+    if require_asset_match:
+        return bool(affected_assets)
+    return True
+
+
 def should_notify_channel(article: dict[str, Any], channel: dict[str, Any]) -> tuple[bool, str]:
     """Evaluate whether a channel should receive a notification for the given article.
 

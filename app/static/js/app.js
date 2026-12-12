@@ -2327,6 +2327,8 @@ async function loadSettings() {
   const [s] = await Promise.all([api("/api/settings"), loadChannels()]);
   document.getElementById("set-poll-interval").value = s.poll_interval_minutes;
   document.getElementById("set-urgent-keywords").value = s.urgent_keywords;
+  const urgentReqEl = document.getElementById("set-urgent-require-asset");
+  if (urgentReqEl) urgentReqEl.checked = s.urgent_require_asset_match !== false;
   document.getElementById("set-nvd-key").value = s.nvd_api_key || "";
   document.getElementById("set-skip-initial").checked = s.skip_initial_sync_notifications;
   document.getElementById("set-auto-cve-enrich").checked = s.auto_cve_enrich !== false;
@@ -3350,6 +3352,7 @@ function bindEvents() {
         body: JSON.stringify({
           poll_interval_minutes: Number(document.getElementById("set-poll-interval").value),
           urgent_keywords: document.getElementById("set-urgent-keywords").value,
+          urgent_require_asset_match: document.getElementById("set-urgent-require-asset")?.checked !== false,
           nvd_api_key: document.getElementById("set-nvd-key").value,
           skip_initial_sync_notifications: document.getElementById("set-skip-initial").checked,
           auto_cve_enrich: document.getElementById("set-auto-cve-enrich").checked,
@@ -3370,6 +3373,9 @@ function bindEvents() {
       if (opsEl) opsEl.value = updated.log_retention_days_ops ?? 90;
       const secEl = document.getElementById("set-retention-security");
       if (secEl) secEl.value = updated.log_retention_days_security ?? 365;
+      const urgentReqEl = document.getElementById("set-urgent-require-asset");
+      if (urgentReqEl) urgentReqEl.checked = updated.urgent_require_asset_match !== false;
+      await loadStats();
       showToast("시스템 및 AI 설정이 저장되었습니다.", "ok");
     } catch (err) {
       showToast(err.message, "error");

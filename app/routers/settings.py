@@ -22,6 +22,7 @@ from app.security import (
     validate_http_url,
 )
 from app.services.activity_logger import record_audit_log
+from app.services.asset_matcher import rescan_all_articles
 from app.services.cve_service import invalidate_detected_cves_cache
 from app.services.delivery_policy import get_platform_delivery_defaults, save_platform_delivery_defaults
 from app.services.summarizer import list_ollama_models
@@ -34,6 +35,7 @@ REQUIRED_DB_TABLES = {"feeds", "articles", "asset_profiles", "app_settings"}
 class SettingsUpdate(BaseModel):
     poll_interval_minutes: int | None = None
     urgent_keywords: str | None = None
+    urgent_require_asset_match: bool | None = None
     auth_enabled: bool | None = None
     ollama_enabled: bool | None = None
     ollama_base_url: str | None = None
@@ -62,6 +64,7 @@ def get_settings() -> dict[str, Any]:
     return {
         "poll_interval_minutes": int(raw.get("poll_interval_minutes", "15")),
         "urgent_keywords": raw.get("urgent_keywords", ""),
+        "urgent_require_asset_match": raw.get("urgent_require_asset_match", "true").lower() == "true",
         "auth_enabled": raw.get("auth_enabled", "true").lower() == "true",
         "ollama_enabled": raw.get("ollama_enabled", "false").lower() == "true",
         "ollama_base_url": raw.get("ollama_base_url", "http://localhost:11434"),
@@ -112,6 +115,8 @@ def update_settings(
         updates["poll_interval_minutes"] = str(interval)
     if body.urgent_keywords is not None:
         updates["urgent_keywords"] = body.urgent_keywords.strip()
+    if body.urgent_require_asset_match is not None:
+        updates["urgent_require_asset_match"] = "true" if body.urgent_require_asset_match else "false"
     if body.auth_enabled is not None:
         updates["auth_enabled"] = "true" if body.auth_enabled else "false"
     if body.bot_whitelist_enabled is not None:
@@ -197,8 +202,19 @@ def update_settings(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    old_urgent_kw = current_raw.get("urgent_keywords", "")
+    old_req_asset = current_raw.get("urgent_require_asset_match", "true").lower()
+    urgency_policy_changed = (
+        ("urgent_keywords" in updates and updates["urgent_keywords"] != old_urgent_kw)
+        or ("urgent_require_asset_match" in updates and updates["urgent_require_asset_match"] != old_req_asset)
+    )
+
     if updates:
         db.set_settings(updates)
+
+    if urgency_policy_changed:
+        rescan_all_articles()
+        invalidate_detected_cves_cache()
 
     if "poll_interval_minutes" in updates:
         from app.main import reschedule_poll_job
@@ -214,6 +230,8 @@ def update_settings(
             audit_details["auth_enabled"] = updates["auth_enabled"]
         if "poll_interval_minutes" in updates:
             audit_details["poll_interval_minutes"] = updates["poll_interval_minutes"]
+        if "urgent_require_asset_match" in updates:
+            audit_details["urgent_require_asset_match"] = updates["urgent_require_asset_match"]
         if changed_delivery_defaults:
             audit_details["channel_delivery_defaults"] = body.channel_delivery_defaults
         record_audit_log(
